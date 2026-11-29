@@ -174,7 +174,7 @@ Pod YAML은 실행 계정·환경변수·볼륨 등의 병합용 템플릿이며
 현재 주소는 다음과 같습니다.
 
 ```text
-asia-northeast3-docker.pkg.dev/final-project-513508/news-rec/news-generator:54317e07df0dc8076c2949f8d66d0368bbdd4af6
+asia-northeast3-docker.pkg.dev/final-project-513508/news-rec/news-generator:f1bc3d2d44b32f192ac7486fc0a2f0e8336fa412
 ```
 
 생성기를 갱신할 때는 다음 순서로 진행합니다.
