@@ -4,20 +4,20 @@
 같은 경로·형식으로 행동 로그 버킷에 쓴다. 다음 `load_raw` 실행이 앞 3시간을 함께 보므로
 (raw_load_lookback_hours) 이 DAG가 조금 늦게 끝나도 다음 시간에 적재된다.
 
-기본은 꺼져 있다. Variable `simulate_readers_enabled=true`일 때만 쓴다(켜기 전에 #기본에 알린다).
+기본은 켜져 있다(#59, #53 머지 뒤). 끌 때는 Variable `simulate_readers_enabled=false`를 넣는다.
 
 가짜 표시는 clean.served.model_version='simulator', clean.actions.source='simulator'까지 남는다.
 가상 독자 reader_id는 uuid5(SIM_NAMESPACE, ...)라 실제 독자와 겹치지 않고, Feast 피처는 모두
 reader_id별로 계산하므로 실제 독자 피처 값은 바뀌지 않는다.
-[계획] 학습 입력에서 model_version='simulator' 행을 기본으로 빼는 조건은 #53의
-training/build_training_set.py에 있다. 켜는 조건: #53이 main에 머지된 뒤에만 true로 둔다.
+학습 입력에서 model_version='simulator' 행은 training/build_training_set.py가 기본으로 뺀다
+(Variable train_include_simulator=true일 때만 넣는다).
 
 실제 독자 로그가 생기면 Variable `simulate_readers_enabled`를 false로 두고, 이후 DAG를 지운다.
 
 Airflow Variables:
   feast_work_image (작업 이미지 태그, materialize와 공유), gcp_project_id, raw_gcs_bucket,
   raw_gcs_prefix(선택), feat_bq_dataset(선택, 기본 feat),
-  simulate_readers_enabled(선택, 기본 false), sim_readers(선택, 기본 200)
+  simulate_readers_enabled(선택, 기본 true), sim_readers(선택, 기본 200)
 """
 import os
 from datetime import datetime, timedelta
@@ -37,7 +37,7 @@ REQUIRED_VARS = ["feast_work_image", "gcp_project_id", "raw_gcs_bucket"]
 
 def check_config(**context) -> None:
     """꺼져 있으면 건너뛰고, 필수 Variable이 없으면 Pod를 띄우기 전에 실패한다."""
-    if Variable.get("simulate_readers_enabled", default_var="false").lower() != "true":
+    if Variable.get("simulate_readers_enabled", default_var="true").lower() != "true":
         raise AirflowSkipException("simulate_readers_enabled가 true가 아니라 건너뛴다")
     missing = [key for key in REQUIRED_VARS if not Variable.get(key, default_var=None)]
     if missing:
