@@ -219,10 +219,11 @@ class SeparationTest(unittest.TestCase):
         self.assertTrue(groups)
         self.assertEqual(set(groups), {"reader_id"}, "reader_id로 묶지 않는 GROUP BY가 생겼다")
 
-    def test_dag_is_off_by_default(self):
-        """Variable이 없으면 쓰지 않는다. 켤 때만 simulate_readers_enabled=true."""
+    def test_dag_is_on_by_default(self):
+        """Variable이 없으면 쓴다(#59). 끌 때만 simulate_readers_enabled=false."""
         src = (Path(__file__).resolve().parents[1] / "dags" / "simulate_readers.py").read_text()
-        self.assertIn('Variable.get("simulate_readers_enabled", default_var="false")', src)
+        self.assertIn('Variable.get("simulate_readers_enabled", default_var="true")', src)
+        self.assertIn('.lower() != "true"', src)
 
 
 if __name__ == "__main__":
