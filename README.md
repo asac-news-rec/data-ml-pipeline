@@ -189,8 +189,9 @@ Pod 설정은 함께 동기화되는 `dags/pod_templates/news-generator.yaml`에
 | 생성기 컨테이너 이름 | `base` |
 | PVC | `news-output` (2Gi, ReadWriteOnce) |
 | 마운트·출력 경로 | `/mnt/news-output` |
-| 기사 모델 | `google/gemini-2.5-flash` |
-| 이미지 모델 | `black-forest-labs/flux.2-klein-4b` |
+| 기사 모델 | Airflow Variable `generator_text_model` |
+| 이미지 모델 | Airflow Variable `generator_image_model` |
+| 기사 temperature | Airflow Variable `generator_temperature` (초기 권장값 `1.2`) |
 
 배치 날짜는 예약 실행의 `data_interval_end`를 한국 시간으로 변환해 사용합니다.
 수동 실행에서 이 값이 없거나 null이면 해당 DagRun의 고정된 `run_after`를 사용합니다.
@@ -239,6 +240,35 @@ UI/CLI로 Airflow 설정 DB에 등록하는 방식 기준입니다. `AIRFLOW_VAR
 주입한 값은 UI/CLI 값보다 우선할 수 있으므로 기존 환경변수 주입 여부도 확인합니다.
 환경변수로 관리한다면 그 변경을 적용할 Airflow 구성요소의 재시작·배포가 필요할 수 있습니다.
 최초 등록한 DAG는 일시 중지 상태이므로 인프라 준비와 실행 검증 후 활성화합니다.
+
+### 모델·temperature Airflow Variable 반영
+
+[현재 코드 / 운영 반영 필요] 모델명과 기사 생성 temperature는 실행할 때 Variables에서
+읽어 `--text-model`, `--image-model`, `--temperature`로 전달합니다. 다음 명령은 운영
+Airflow 환경에서 실행하며, UI의 Variables에서 같은 키를 등록·수정해도 됩니다.
+
+```bash
+airflow variables set generator_text_model 'google/gemini-2.5-flash'
+airflow variables set generator_image_model 'black-forest-labs/flux.2-klein-4b'
+airflow variables set generator_temperature '1.2'
+```
+
+위 모델 ID는 기존 설정 예시입니다. 기사 모델은 JSON Schema 구조화 출력을,
+이미지 모델은 생성기가 사용하는 Images API의 요청·응답 형식을 지원해야 합니다.
+temperature는 기사 생성에만 적용하며 생성기가 0~2의 유한한 숫자인지 검사합니다.
+세 Variable 중 하나라도 없으면 Pod 생성 전 템플릿 렌더링이 실패합니다.
+
+최초 전환 순서는 새 `--temperature` 인자를 지원하는 백엔드 생성기 이미지 빌드·업로드,
+`generator_work_image` 교체, 위 세 Variable 등록, 이 DAG 배포입니다. 이전 생성기
+이미지는 새 인자를 지원하지 않으므로 이미지 교체를 DAG 배포보다 먼저 완료합니다.
+이후 모델·temperature만 바꿀 때는 Variable 값만 수정하면 다음 작업부터 적용되며
+이미지 빌드·DAG 재배포는 필요하지 않습니다. 실행 중인 Pod와 저장된 기사는 바뀌지 않습니다.
+`AIRFLOW_VAR_GENERATOR_*` 환경변수로도 주입 중이라면 설정 우선순위를 확인합니다.
+
+실험 결과 비교는 새 DagRun으로 수행합니다. 같은 DagRun을 재시도·Clear하면 기존
+JSONL 기사를 재사용할 수 있습니다. 설정 롤백은 이전 Variable 값으로 복원하며,
+`--temperature` 지원 전 이미지로 되돌릴 때는 DAG부터 이전 버전으로 복원합니다.
+새 클라우드 리소스는 만들지 않으며 모델에 따라 OpenRouter 사용료가 달라질 수 있습니다.
 
 ### Secret·GCS·DB 연결
 
@@ -294,7 +324,7 @@ git diff --check
 
 Airflow와 Kubernetes provider가 설치된 환경에서는 다음으로 실제 DAG를 import하고
 날짜 인자를 렌더링합니다. 예약 실행, 수동 실행의 null·누락 값, 한국 날짜 경계,
-같은 실행의 재시도·Clear 인자 유지, Variable별 이미지 변경·누락 오류와 최종 Pod 설정을
+같은 실행의 재시도·Clear 인자 유지, Variable별 이미지·모델·temperature 변경과 누락 오류, 최종 Pod 설정을
 외부 API·클러스터 접속 없이 검사합니다.
 
 ```bash

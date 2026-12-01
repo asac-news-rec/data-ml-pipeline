@@ -10,8 +10,9 @@ from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperato
 
 # 실제 업로드한 전체 이미지 주소를 Airflow Variable generator_work_image에 등록합니다.
 POD_TEMPLATE_FILE = str(Path(__file__).resolve().parent / "pod_templates" / "news-generator.yaml")
-TEXT_MODEL = "google/gemini-2.5-flash"
-IMAGE_MODEL = "black-forest-labs/flux.2-klein-4b"
+TEXT_MODEL = "{{ var.value.generator_text_model }}"
+IMAGE_MODEL = "{{ var.value.generator_image_model }}"
+TEMPERATURE = "{{ var.value.generator_temperature }}"
 IMAGE_BASE_URL = "https://storage.googleapis.com/final-project-513508-news-thumbnails/images"
 # Pod 템플릿에서도 같은 경로에 결과 저장소를 마운트해야 합니다.
 OUTPUT_ROOT = "/mnt/news-output"
@@ -39,6 +40,7 @@ with DAG(
         arguments=[
             "--text-model", TEXT_MODEL,
             "--image-model", IMAGE_MODEL,
+            "--temperature", TEMPERATURE,
             "--count", "1",
             "--output-root", OUTPUT_ROOT,
             "--date", "{{ (data_interval_end | default(dag_run.run_after, true)).in_timezone('Asia/Seoul').strftime('%Y-%m-%d') }}",

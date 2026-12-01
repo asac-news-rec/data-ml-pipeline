@@ -1,4 +1,4 @@
-"""실제 DAG의 날짜·실행 ID 렌더링을 외부 서비스 없이 검증합니다."""
+"""실제 DAG의 날짜·모델·temperature·Pod 설정을 외부 서비스 없이 검증합니다."""
 
 from pathlib import Path
 import runpy
@@ -15,6 +15,11 @@ ROOT = Path(__file__).resolve().parents[1]
 DAG_MODULE = runpy.run_path(str(ROOT / "dags/generate_news.py"))
 DAG = DAG_MODULE["dag"]
 TASK = DAG.get_task("generate_and_store")
+VARIABLES = {
+    "generator_text_model": "test-provider/text-model",
+    "generator_image_model": "test-provider/image-model",
+    "generator_temperature": "1.2",
+}
 
 
 class NewsGenerationDagTests(unittest.TestCase):
@@ -23,6 +28,7 @@ class NewsGenerationDagTests(unittest.TestCase):
             "dag": DAG,
             "dag_run": SimpleNamespace(run_after=pendulum.datetime(2026, 11, 20, 16, tz="UTC")),
             "run_id": "manual__same-run",
+            "var": {"value": VARIABLES},
             **extra,
         }
         return TASK.render_template(TASK.arguments, context)
@@ -74,6 +80,25 @@ class NewsGenerationDagTests(unittest.TestCase):
         with self.assertRaises(UndefinedError):
             TASK.render_template(TASK.image, {"var": {"value": {}}})
 
+    def test_models_and_temperature_change_with_variables(self) -> None:
+        for suffix, temperature in [("a", "0"), ("b", "1.2"), ("c", "2")]:
+            variables = {
+                "generator_text_model": f"test-provider/text-{suffix}",
+                "generator_image_model": f"test-provider/image-{suffix}",
+                "generator_temperature": temperature,
+            }
+            with self.subTest(temperature=temperature):
+                arguments = self.render(var={"value": variables})
+                self.assertEqual(self.argument(arguments, "--text-model"), variables["generator_text_model"])
+                self.assertEqual(self.argument(arguments, "--image-model"), variables["generator_image_model"])
+                self.assertEqual(self.argument(arguments, "--temperature"), temperature)
+
+    def test_missing_generation_setting_fails_before_pod_creation(self) -> None:
+        for name in VARIABLES:
+            variables = {key: value for key, value in VARIABLES.items() if key != name}
+            with self.subTest(variable=name), self.assertRaises(UndefinedError):
+                self.render(var={"value": variables})
+
     def test_image_owned_by_operator_and_template_path_exists(self) -> None:
         module = runpy.run_path(str(ROOT / "dags/generate_news.py"))
         task = module["dag"].get_task("generate_and_store")
@@ -82,7 +107,7 @@ class NewsGenerationDagTests(unittest.TestCase):
             "dag": module["dag"],
             "dag_run": SimpleNamespace(run_after=pendulum.datetime(2026, 11, 20, 16, tz="UTC")),
             "run_id": "manual__same-run",
-            "var": {"value": {"generator_work_image": image}},
+            "var": {"value": {**VARIABLES, "generator_work_image": image}},
         })
         template = Path(task.pod_template_file)
         self.assertTrue(template.is_file())
@@ -94,6 +119,10 @@ class NewsGenerationDagTests(unittest.TestCase):
         with patch.object(type(task), "hook", MagicMock(is_in_cluster=True)):
             built = task.build_pod_request_obj()
         self.assertEqual(built.spec.containers[0].image, image)
+        arguments = built.spec.containers[0].args
+        self.assertEqual(self.argument(arguments, "--text-model"), VARIABLES["generator_text_model"])
+        self.assertEqual(self.argument(arguments, "--image-model"), VARIABLES["generator_image_model"])
+        self.assertEqual(self.argument(arguments, "--temperature"), VARIABLES["generator_temperature"])
         self.assertEqual(built.spec.service_account_name, "airflow-task")
         self.assertEqual(built.spec.volumes[0].persistent_volume_claim.claim_name, "news-output")
         self.assertEqual(built.spec.containers[0].volume_mounts[0].mount_path, "/mnt/news-output")
