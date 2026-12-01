@@ -63,6 +63,46 @@ Data pipeline (ingest, clean, features) and ML training
 - Airflow Variable: `embed_work_image`, `gcp_project_id`, `embed_db_user`, `embed_db_password_secret`(필수), `embed_db_name`, `feat_bq_dataset`, `embed_model_revision`, `embed_limit`.
 - 권한: 작업 Pod 계정에 Secret 읽기, `feat` 쓰기, BigQuery job 실행. DB는 `news_articles` 읽기 전용 계정.
 
+## 뉴스 순위 집계 (`build_news_rankings`)
+
+**[현재 코드 / 운영 배포 전]** 이 저장소는 순위 작업을 실행하는
+`dags/build_news_rakings_airflow.py`와 `dags/pod_templates/news-rankings.yaml`을 관리합니다.
+집계 로직·작업 이미지·DB 테스트는 backend 저장소의 `ranking/` 소유입니다.
+실행·빌드·검증의 상세 안내는 `backend/ranking/README.md`를 참고합니다.
+
+DAG는 5분마다 KubernetesPodOperator로 백엔드 집계 이미지를 실행합니다.
+실행 명령은 `python -m ranking.build_news_rankings --snapshot-at <기준 시각>`입니다.
+`popular`는 최근 24시간 조회 독자 수, `likes`는 최근 24시간에 등록되어 유지 중인
+좋아요 수, `trending`은 최근 5분 조회 횟수입니다.
+집계 구간은 시작 포함·끝 제외이며 기준 시각은 `data_interval_end`로 고정합니다.
+수동 실행은 고정된 `dag_run.run_after`를 직전 5분 경계로 내립니다.
+
+Pod 기본 계정·DB 환경변수·CPU·메모리는 YAML에 있습니다.
+DAG가 YAML을 dict로 읽어 전달하면 Airflow가 내부 Variable을 실행 시 렌더링합니다.
+`RANKING_WORK_NAMESPACE`와 `RANKING_WORK_SERVICE_ACCOUNT`를 설정하면 YAML의
+기본값 `airflow`, `airflow-task`보다 우선합니다.
+
+| Airflow Variable | 값 |
+| --- | --- |
+| `ranking_work_image` | backend에서 빌드·업로드한 집계 이미지 전체 주소·태그 또는 digest (필수) |
+| `ranking_db_user` | 집계용 PostgreSQL 계정 (필수) |
+| `ranking_db_password_secret` | 그 계정 비밀번호의 Secret 전체 버전 경로 (필수) |
+| `ranking_db_host` | 기본 `cloud-sql-proxy` |
+| `ranking_db_port` | 기본 `5432` |
+| `ranking_db_name` | 기본 `newsdb` |
+
+운영 테이블·DB 권한과 Pod의 Workload Identity·Secret 읽기 권한이 필요합니다.
+DAG는 처음에 일시 정지 상태로 등록됩니다.
+코드 이동 전 이미지는 `transform.build_news_rankings`를 실행하므로 새 DAG와 혼용하지 않습니다.
+DAG를 정지한 상태에서 backend의 새 이미지와 DAG·Variable을 함께 반영하고,
+수동 실행 결과를 확인한 뒤 활성화합니다. 롤백도 실행 명령과 이미지 주소를 함께 되돌립니다.
+
+이 저장소에서는 DAG·Pod 구성만 검증합니다.
+
+```bash
+python -m unittest discover -s tests -p test_news_rankings_dag.py -v
+```
+
 ## 행동 로그 GCS 내보내기
 
 `dags/export_behavior_logs.py`는 PostgreSQL에 커밋된 행동 로그를 GCS에
@@ -163,28 +203,42 @@ DB의 동일 기사 ID는 UPDATE하므로 중복 INSERT하지 않습니다. 해�
 있습니다. Clear도 같은 DagRun일 때만 이 조건을 따르며 새로 트리거한 DagRun은 별도 생성 작업입니다.
 작업이 끝나면 Pod는 삭제되지만 PVC 파일은 유지됩니다.
 
-### 이미지 버전 수동 반영
+### 이미지 버전 Airflow Variable 반영
 
-[현재] 백엔드 생성기 CD는 이미지 빌드·검사·Artifact Registry 업로드까지 수행합니다.
-pipeline 저장소의 이슈·PR은 자동 생성하지 않으며 `PIPELINE_REPO_TOKEN`은 필요하지 않습니다.
-
-이미지 주소는 `dags/generate_news.py`의 `GENERATOR_IMAGE` 한 곳에서 관리합니다.
+[현재 코드 / 운영 전환 전] 생성기 이미지 주소는 Airflow Variable
+`generator_work_image`에서 실행 시 읽습니다. DAG에 이미지 태그를 직접 적지 않습니다.
 Pod YAML은 실행 계정·환경변수·볼륨 등의 병합용 템플릿이며 `image` 값을 두지 않습니다.
-실제 Pod에는 KubernetesPodOperator의 `image=GENERATOR_IMAGE` 값이 적용됩니다.
-현재 주소는 다음과 같습니다.
+최종 Pod에는 `image="{{ var.value.generator_work_image }}"`를 렌더링한 값이 적용됩니다.
+Variable이 없으면 Pod 생성 전 템플릿 렌더링이 실패하며 이전 이미지로 자동 대체하지 않습니다.
 
-```text
-asia-northeast3-docker.pkg.dev/final-project-513508/news-rec/news-generator:f1bc3d2d44b32f192ac7486fc0a2f0e8336fa412
+**최초 전환:** 변경한 DAG를 운영에 반영하기 전에, 운영 Airflow의 Variables에
+`generator_work_image`를 등록합니다. 기존 DAG에 지정돼 있던 이미지 주소를 유지하는 예는 다음과 같습니다.
+
+```bash
+airflow variables set generator_work_image \
+  'asia-northeast3-docker.pkg.dev/final-project-513508/news-rec/news-generator:f1bc3d2d44b32f192ac7486fc0a2f0e8336fa412'
 ```
 
-생성기를 갱신할 때는 다음 순서로 진행합니다.
+위 명령은 운영 Airflow 환경에서 실행합니다. UI의 Variables에서 같은 키와 값을
+등록해도 됩니다. 이후 이번 DAG 변경을 이슈·연결 브랜치·PR 절차로 반영하고,
+운영 DAG 동기화와 수동 실행 결과를 확인합니다. 실제 운영 Variable 등록은 별도 작업입니다.
 
-1. 백엔드 Actions → generator-cd → 성공한 실행 → Summary의 이미지 주소를 복사합니다.
-2. `dags/generate_news.py`의 `GENERATOR_IMAGE`를 새 전체 주소로 바꿉니다.
-3. 이 저장소의 이슈 → 연결 브랜치 → PR → 승인·머지 절차로 반영합니다.
+**이후 이미지 교체:** 백엔드 생성기 CD는 이미지 빌드·검사·Artifact Registry
+업로드까지 수행합니다. pipeline 저장소의 이슈·PR이나 Airflow Variable을 자동 변경하지 않습니다.
+`PIPELINE_REPO_TOKEN`은 필요하지 않습니다.
 
-머지 후 기존 git-sync가 DAG와 템플릿을 Airflow에 전달합니다. 최초 등록한 DAG는
-일시 중지 상태이므로 인프라 준비와 실행 검증 후 활성화합니다.
+1. 백엔드 Actions → generator-cd → 성공한 실행 → Summary의 전체 이미지 주소를 복사합니다.
+2. 운영 Airflow의 `generator_work_image` 값을 해당 주소로 변경합니다.
+3. 이후 새 태스크가 생성한 Pod의 이미지와 생성·적재 결과를 확인합니다.
+
+이미지 주소만 바꾸는 경우 DAG 파일·Pod YAML 수정과 그 변경을 위한 pipeline PR은 필요하지 않습니다.
+Python·SQL·Dockerfile 등 실제 생성기 소스가 바뀌면 해당 소스 저장소의 이슈·PR 절차는 유지합니다.
+새 주소는 커밋 SHA 태그 또는 digest로 지정합니다. 실행 중인 Pod의 이미지는 바뀌지 않습니다.
+
+UI/CLI로 Airflow 설정 DB에 등록하는 방식 기준입니다. `AIRFLOW_VAR_GENERATOR_WORK_IMAGE`로
+주입한 값은 UI/CLI 값보다 우선할 수 있으므로 기존 환경변수 주입 여부도 확인합니다.
+환경변수로 관리한다면 그 변경을 적용할 Airflow 구성요소의 재시작·배포가 필요할 수 있습니다.
+최초 등록한 DAG는 일시 중지 상태이므로 인프라 준비와 실행 검증 후 활성화합니다.
 
 ### Secret·GCS·DB 연결
 
@@ -240,7 +294,8 @@ git diff --check
 
 Airflow와 Kubernetes provider가 설치된 환경에서는 다음으로 실제 DAG를 import하고
 날짜 인자를 렌더링합니다. 예약 실행, 수동 실행의 null·누락 값, 한국 날짜 경계,
-같은 실행의 재시도·Clear 인자 유지와 이미지 설정을 외부 API·클러스터 접속 없이 검사합니다.
+같은 실행의 재시도·Clear 인자 유지, Variable별 이미지 변경·누락 오류와 최종 Pod 설정을
+외부 API·클러스터 접속 없이 검사합니다.
 
 ```bash
 python -m unittest discover -s tests -p test_generate_news.py
@@ -262,8 +317,8 @@ airflow dags list
 썸네일은 10건마다 생성되므로 첫 1건에 PNG가 없는 것은 정상입니다. 썸네일 생성 대상까지
 누적 실행한 뒤 GCS 업로드와 화면의 이미지 표시를 확인하고 예약 실행을 활성화합니다.
 
-장애 시 DAG를 일시 중지하고 `generate_news.py`의 `GENERATOR_IMAGE`를 이전 버전으로
-되돌립니다. 이미 삭제한 PVC 파일은 이미지 롤백으로 복구되지 않습니다.
+장애 시 DAG를 일시 중지하고 운영 Airflow의 `generator_work_image`를 이전에 검증한
+이미지 주소로 되돌린 뒤 수동 실행으로 확인합니다. 이미 삭제한 PVC 파일은 이미지 롤백으로 복구되지 않습니다.
 OpenRouter 사용료와 이미지 저장·전송 비용은 실행 주기와 생성 건수에 따라 발생합니다.
 
 ### 로컬 검증 파일과 커밋 범위

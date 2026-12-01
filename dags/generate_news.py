@@ -8,8 +8,7 @@ from airflow.sdk import DAG
 from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
 
 
-# 생성기 이미지의 커밋 SHA는 업로드한 버전으로 교체합니다.
-GENERATOR_IMAGE = "asia-northeast3-docker.pkg.dev/final-project-513508/news-rec/news-generator:f1bc3d2d44b32f192ac7486fc0a2f0e8336fa412"
+# 실제 업로드한 전체 이미지 주소를 Airflow Variable generator_work_image에 등록합니다.
 POD_TEMPLATE_FILE = str(Path(__file__).resolve().parent / "pod_templates" / "news-generator.yaml")
 TEXT_MODEL = "google/gemini-2.5-flash"
 IMAGE_MODEL = "black-forest-labs/flux.2-klein-4b"
@@ -32,7 +31,7 @@ with DAG(
         task_id="generate_and_store",
         name="news-generator",
         namespace="airflow",
-        image=GENERATOR_IMAGE,
+        image="{{ var.value.generator_work_image }}",
         # 인프라가 준비한 템플릿에서 실행 계정·볼륨·Secret·DB 연결을 받습니다.
         pod_template_file=POD_TEMPLATE_FILE,
         base_container_name="base",

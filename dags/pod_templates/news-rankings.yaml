@@ -1,0 +1,31 @@
+# 이미지·실행 명령·집계 시각은 build_news_rakings_airflow.py에서 지정합니다.
+# {{ ... }} 값은 DAG가 YAML을 dict로 읽은 후 Airflow가 실행 시 렌더링합니다.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: news-rankings
+  namespace: airflow
+spec:
+  restartPolicy: Never
+  serviceAccountName: airflow-task
+  containers:
+    - name: base
+      env:
+        - name: PGHOST
+          value: "{{ var.value.get('ranking_db_host', 'cloud-sql-proxy') }}"
+        - name: PGPORT
+          value: "{{ var.value.get('ranking_db_port', '5432') }}"
+        - name: PGDATABASE
+          value: "{{ var.value.get('ranking_db_name', 'newsdb') }}"
+        - name: PGUSER
+          value: "{{ var.value.ranking_db_user }}"
+        # 비밀번호 값 대신 Secret Manager의 전체 버전 경로만 전달합니다.
+        - name: PGPASSWORD_SECRET
+          value: "{{ var.value.ranking_db_password_secret }}"
+      resources:
+        requests:
+          cpu: "100m"
+          memory: "128Mi"
+        limits:
+          cpu: "500m"
+          memory: "256Mi"
