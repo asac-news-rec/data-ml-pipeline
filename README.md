@@ -3,6 +3,10 @@ Data pipeline (ingest, clean, features) and ML training
 
 ## 현재 구성
 
+- [임시] `dags/collect_interest_readers.py`(#67): 기존 100명 관심사 독자의 HTTPS 행동 수집. Pod 템플릿은 `dags/pod_templates/interest-collector.yaml`, 테스트는 `tests/test_interest_collector.py`입니다. 서버 배포 전입니다.
+  - 실제 데이터와 섞이는 범위: 개인화 검증용 합성 데이터의 피처·학습 포함을 의도합니다. 실제 API 경유로 `source=browser`이며 `model_version='simulator'`를 강제하지 않아 `train_include_simulator=false`로 제외되지 않습니다. 스키마는 같지만 학습 데이터 구성과 공통 모델·기사 집계에 영향을 줄 수 있습니다.
+  - 대상 목록은 전용 PVC `/collection/cohort/readers.json`에 배포 전에 보관하고 실행별 `/collection/reports/*-state-summary.json` 및 `*-audit.jsonl`과 대조합니다. reader_id 목록 JOIN으로 향후 분석·학습에서 구분할 수 있으며, 자동 제외는 현재 구현하지 않았습니다. 생성·보존·분리 절차는 [운영 문서](docs/interest-collector.md)를 따릅니다.
+
 - `dags/`: Airflow DAG. 연결 확인용 `hello_airflow.py`(#12), 행동 로그 GCS 내보내기 `export_behavior_logs.py`(#14), Feast materialize `materialize_feast.py`(#16), GCS → BigQuery raw 적재 `load_raw.py`(#32), raw → clean 정제 `clean_events.py`(#34), 기사 임베딩 `embed_articles.py`(#36), Feast 원천 표 `build_feast_sources.py`(#38), 매일 학습 `train_pctr.py`(#52)가 있다.
 - `transform/`: 정제 코드. `clean_events.py`가 `sql/clean_events.sql`로 `clean.*`을 만든다. `build_feast_sources.py`는 `clean.actions` + `feat.article_*`로 Feast 원천 표 4개를 매시 다시 만든다(SQL `transform/sql/build_feast_sources.sql`, `prepare_sources.py`와 같은 계산).
 - `ingest/`: 적재 코드. `load_raw.py`가 GCS 행동 로그를 `raw.served`·`raw.actions`에 넣는다. `embed_articles.py`가 Cloud SQL 새 기사를 multilingual-e5-base로 임베딩해 `feat.article_embedding`·`feat.article_meta`에 넣는다.

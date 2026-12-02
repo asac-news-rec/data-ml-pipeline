@@ -1,7 +1,8 @@
 """수집: 기존 관심사 독자 쿠키를 유지하는 Node+k6 Pod를 수동 실행합니다.
 
-frontend #75 이미지와 전용 PVC/Secret이 먼저 필요합니다. 학습·피처 계약은 변경하지
-않습니다. 서버 1시간 검증 후 duration_seconds=86400으로 확대합니다.
+frontend #75 이미지와 전용 PVC/Secret이 먼저 필요합니다. 스키마 변경은 없지만
+합성 행동은 피처·학습에 포함됩니다(docs/interest-collector.md). 서버 1시간 검증 후
+duration_seconds=86400으로 확대합니다.
 """
 from datetime import timedelta
 from pathlib import Path
@@ -54,6 +55,7 @@ with DAG(
         do_xcom_push=False,
         reattach_on_restart=True,
         startup_timeout_seconds=600,
+        schedule_timeout_seconds=600,
         execution_timeout=timedelta(hours=26),
         active_deadline_seconds=93000,
         termination_grace_period=60,

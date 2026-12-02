@@ -27,6 +27,11 @@ class InterestCollectorTest(unittest.TestCase):
         self.assertFalse(task.arguments)
         self.assertFalse(task.do_xcom_push)
         self.assertTrue(task.reattach_on_restart)
+        self.assertEqual(task.schedule_timeout_seconds, 600)
+        self.assertEqual(task.startup_timeout_seconds, 600)
+        self.assertEqual(task.active_deadline_seconds, 93000)
+        self.assertEqual(task.execution_timeout.total_seconds(), 93600)
+        self.assertEqual(task.termination_grace_period, 60)
         self.assertEqual(dag.params["duration_seconds"], 3600)
         with self.assertRaises(ParamValidationError):
             dag.params["duration_seconds"] = 1
