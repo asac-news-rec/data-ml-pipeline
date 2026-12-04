@@ -56,5 +56,58 @@ MLflow 서버는 클러스터 안에서만 접근된다. 로컬에서는 `MLFLOW
 
 가상 독자 로그(`model_version='simulator'`)는 기본으로 뺀다. `train_include_simulator=true`일 때만 넣고, 넣은 행 수를 MLflow `simulated_rows`에 남긴다.
 
+시험 독자는 `train_include_simulator`와 상관없이 독자 단위로 뺀다(#67). 그 독자의 클릭·노출·미클릭 행이 모두 빠지고, Feast 피처에는 남는다.
+
+| 무엇 | 어떻게 알아보나 | 넣는 곳 |
+|---|---|---|
+| 표시 없이 들어온 시험 독자(12/1 관심사 독자 100명, 12/1 부하 시험 독자) | `clean.excluded_readers`의 `reader_id` | `training/excluded_readers.py` |
+| 관심사 독자 수집기(frontend #75) | `clean.actions.source='simulator'`인데 served `model_version`이 `simulator`가 아닌 독자 | 로깅 서버가 표시 |
+
+`clean.excluded_readers`에 독자를 넣는 법(목록 파일은 레포에 넣지 않는다):
+
+```bash
+GCP_PROJECT_ID=final-project-513508 python training/excluded_readers.py \
+  --reason "12/1 부하 시험(infra #91)" k6-...-exclusions-v2.json
+```
+
+같은 독자는 다시 넣지 않는다. 표가 없으면 만든다. 학습 쿼리는 이 표를 읽으므로, 처음 배포 전에 한 번 만들어 둬야 한다.
+
+⚠️ 수집기 독자는 **수집을 시작하기 전에** 이 표에 등록한다. 수집기 조건(`source='simulator'` action)은 action이 한 번도 없는 독자(노출만 받고 action 전송 실패)를 잡지 못한다. 그런 독자의 노출은 label=0으로 학습에 들어간다. 목록 파일의 `reader_ids`가 비어 있으면(실패한 시험) 아무것도 쓰지 않고 끝난다.
+
+수집기·부하 시험을 돌리는 순서:
+
+1. 시험에 쓸 독자 ID 목록을 만든다(수집기 audit·제외 파일).
+2. `training/excluded_readers.py`로 `clean.excluded_readers`에 등록하고, 등록된 수를 표에서 확인한다.
+3. 수집·시험을 시작한다.
+4. 시험 중에 새로 생긴 독자(진단용 feed 요청 등)가 있으면 끝난 뒤 같은 방법으로 추가한다.
+
+### 배포·롤백 (`clean.excluded_readers`)
+
+| 상황 | 02:30 `train_pctr` 결과 | champion·추론 서버 |
+|---|---|---|
+| 새 `train_work_image`인데 표가 없다 | BigQuery `Not found: Table ...excluded_readers` → 종료 코드 1, retries 뒤 failed, DAG run failed | 그대로(새 모델 없음, `restart_inference_server`는 skip) |
+| 표는 있는데 비어 있다 | 정상 학습. 수집기 독자 조건만 적용된다 | 지표 기준을 넘으면 바뀐다 |
+| 이미지를 이전 버전으로 되돌린다 | 정상 학습. 예전 쿼리는 표를 읽지 않아 시험 독자가 다시 들어간다 | 지표 기준을 넘으면 바뀐다 |
+
+- 배포 순서: 표 생성·독자 등록 → PR 머지 → Airflow Variable `train_work_image` 교체.
+- 롤백: Variable `train_work_image`만 이전 값으로 되돌린다. 표는 지우지 않는다(예전 이미지는 표를 읽지 않으므로 남아 있어도 영향이 없고, 다시 배포할 때 그대로 쓴다).
+- dev 시험(`CLEAN_BQ_DATASET=dev_<이름>`)도 그 dataset에 `excluded_readers`가 있어야 한다. 비어 있어도 된다.
+
+### 제외가 너무 많이 빠질 때 알아채기
+
+`source='simulator'`가 실제 독자에게 잘못 붙으면 그 독자 행이 통째로 빠진다. `train_pctr` 로그의 `impression N행, 클릭 M`으로 본다.
+
+- 기준: 전날 실행보다 impression 행이 **30% 넘게 줄면** 원인을 확인한다. 이 숫자는 새 이미지의 첫 운영 실행 값을 보고 다시 정한다.
+- 확인 쿼리: 날짜별 `source='simulator'` 독자 수가 갑자기 늘었는지 본다.
+
+```sql
+SELECT event_date, source, COUNT(DISTINCT reader_id) AS readers
+FROM `final-project-513508.clean.actions`
+WHERE event_date >= DATE_SUB(CURRENT_DATE('Asia/Seoul'), INTERVAL 14 DAY)
+GROUP BY 1, 2 ORDER BY 1, 2
+```
+
+- 알림: 지금 DML DAG에는 Slack 알림이 없다. 그래서 위 숫자를 학습 로그에 따로 남기고 줄어든 비율로 알리는 일은 #73에서 한다.
+
 재시작 task는 Airflow 스케줄러 안에서 돈다(LocalExecutor). 스케줄러 계정의 `inference` 네임스페이스 deployment `get`·`patch` 권한이 필요하다.
 추론 서버는 `MODEL_URI=models:/pctr@champion`으로 떠 있어야 한다.
