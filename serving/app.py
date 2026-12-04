@@ -22,8 +22,9 @@ from .recommend import (CandidatePool, CursorError, decode_cursor, load_ranking,
                         save_ranking)
 
 ROOT = Path(__file__).resolve().parents[1]
-# /v1/recommend가 점수를 낼 때 모든 후보에 넣는 position 피처 값. 응답·반환 기록의 position은 정렬 뒤 순번이다.
-# 후보 순서(최신순)가 점수에 섞이지 않고, 점수는 "1번 자리에 보였을 때의 클릭 확률"로 읽는다.
+# Feast 요청 값 exposure_request.position에 넣는 값. 모델은 position을 피처로 쓰지 않는다(11/29 멘토링).
+# 옛 모델(pctr v1~v4)은 serving/matrix.py LEGACY_FILL로 같은 값(1)을 채워 읽는다.
+# 응답·반환 기록의 position은 점수로 정렬한 뒤의 순번이다.
 SCORE_POSITION = 1
 logger = logging.getLogger("uvicorn.error")
 Reason = Literal["READER_FEATURES_NOT_FOUND", "ARTICLE_FEATURES_NOT_FOUND", "UNKNOWN_ARTICLE"]
@@ -90,7 +91,7 @@ class RankRequest(BaseModel):
     reader_id: str = Field(description="익명 독자 ID(쿠키에서 검증한 reader_id). 독자 피처를 찾는 열쇠다.")
     candidates: list[str] = Field(min_length=1, max_length=200, description=(
         "점수를 매길 article_id 목록(news_articles.id, news- 뒤 16진수 32자). 1~200개, 권장 20~30개. "
-        "추천 전에 보여 줄 순서대로 넣는다. 이 순서가 모델의 position(1부터) 피처가 된다. 중복 없이 넣는다."))
+        "중복 없이 넣는다. 넣는 순서는 점수에 쓰지 않는다(노출 자리는 피처가 아니다)."))
     context: Context = Field(description="요청 시점의 정보")
     top_k: int | None = Field(default=None, ge=1, description=(
         "점수 상위 몇 개를 돌려받을지. 1 이상, candidates 개수 이하. 생략하거나 null이면 점수를 낸 후보를 모두 돌려준다. "
@@ -179,7 +180,7 @@ DESCRIPTION = """뉴스 WAS가 추천순 피드를 만들 때 부르는 API. WAS
 
 처리 규칙
 - 후보 선정, 점수 계산, 정렬, 페이지 나누기, 페이지 간 중복·누락 방지는 추천 서버가 한다. WAS는 후보를 고르지 않는다.
-- 점수(`score`): 모든 후보가 1번 자리에 보였다고 보고 계산한 클릭 확률. 응답의 `position`은 점수로 정렬한 뒤의 순번이다.
+- 점수(`score`): 클릭 확률. 노출 자리(position)는 피처로 쓰지 않는다. 응답의 `position`은 점수로 정렬한 뒤의 순번이다.
 - 후보: 해당 분류에서 최근 7일 안에 발행된 최신 기사 200개. 후보 목록은 매시 갱신되고 추천 서버는 5분마다 다시 읽는다.
 - 첫 조회 때 정렬한 목록을 30분 보관한다. 다음 페이지는 그 목록에서 이어서 꺼내므로 새 기사가 들어와도 중복·누락이 없다.
 - 최신순·조회수순·좋아요순은 WAS가 DB에서 직접 조회한다. 이 API는 추천순에만 쓴다.
@@ -292,10 +293,11 @@ def recommend(request: RecommendRequest = Body(openapi_examples=examples.RECOMME
         candidates = app.state.pool.pick(request.category, request.subcategory)
         ranked: list[tuple[str, float]] = []
         if candidates:
-            # 후보 순서(최신순)가 점수에 들어가지 않게 모두 같은 위치(SCORE_POSITION)에 보였다고 보고 점수를 낸다.
+            # Feast 요청 값 position은 모든 후보에 SCORE_POSITION을 넣는다(점수에는 쓰지 않는다).
             online = fetch_online(app.state.store, request.reader_id, candidates, datetime.now(timezone.utc),
                                   positions=[SCORE_POSITION] * len(candidates))
-            scores = check_scores(app.state.model.predict(to_matrix(online)), len(candidates))
+            matrix = to_matrix(online, app.state.model.feature_names)
+            scores = check_scores(app.state.model.predict(matrix), len(candidates))
             # 점수가 같으면 후보 순서(최신순)를 지킨다
             order = sorted(range(len(candidates)), key=lambda i: -scores[i])
             ranked = [(candidates[i], float(scores[i])) for i in order]
@@ -350,7 +352,7 @@ def rank(request: RankRequest = Body(openapi_examples=examples.REQUESTS)) -> Ran
             [article_id for article_id, _ in known], request.context.request_time,
             [position for _, position in known],
         )
-        matrix = to_matrix(online)
+        matrix = to_matrix(online, app.state.model.feature_names)
         pctrs = check_scores(app.state.model.predict(matrix), len(known))
     except Exception as exc:
         logger.exception("추론 실패 request_id=%s", request.request_id)

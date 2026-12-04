@@ -2,7 +2,7 @@
 
 Feast training set(`features/feast/data/training_set.parquet`)으로 PCTR baseline LightGBM을 학습한다.
 
-입력은 일반 9열 + `u_emb` 768 + `a_emb` 768 + `label` + `split`이다. `label`은 impression 기준 클릭 여부다.
+입력은 일반 8열 + `u_emb` 768 + `a_emb` 768 + `label` + `split`이다. training set의 `position` 열은 모델 입력에 쓰지 않는다(11/29 멘토링, 추론 때 알 수 없는 값). `label`은 impression 기준 클릭 여부다.
 
 ## 실행
 
@@ -28,6 +28,8 @@ uv run --frozen --extra train python training/train_lgbm.py \
 training set에 `simulated` 열이 없으면 등록만 하고 champion은 옮기지 않는다. `simulated` 열은 `training/build_training_set.py`가 실제 로그로 만들 때만 붙인다. 그래서 아래 예시처럼 `--training-set` 없이 로컬 가짜 로그로 학습한 모델은 champion이 되지 않는다.
 
 champion과 피처 열(이름·순서)이 다르면 새 모델을 등록만 하고 champion은 옮기지 않는다. 지금 떠 있는 추론 서버 이미지가 새 열을 읽지 못할 수 있기 때문이다. 피처를 바꿀 때는 학습 이미지 → 새 모델 등록 → 새 추론 서버 이미지 배포 → MLflow에서 그 버전에 champion alias를 직접 옮김 순서로 한다. 다음 `train_pctr` 실행의 `restart_inference_server`가 바뀐 champion을 보고 추론 서버를 재시작한다. 추론 서버는 시작할 때 모델 피처 열이 `serving/matrix.py`와 다르면 뜨지 않는다.
+
+`position` 제거(11/29 멘토링) 때는 추론 서버가 옛 열(`position` 포함, pctr v1~v4) 모델도 읽는다(`serving/matrix.py` `LEGACY_FILL`). 그래서 새 추론 서버 이미지를 학습 이미지보다 먼저 배포해도 된다. 옛 champion은 그 모델의 열 순서로 같은 `valid`를 평가해 `champion_valid_auc` 등으로 남긴다. alias를 옮길지는 이 값과 새 모델의 `valid_auc`를 비교해 정한다.
 
 입력 행렬(열 순서·결측 채우기)은 `serving/matrix.py` 하나를 추론 서버와 같이 쓴다. 학습 이미지는 저장소 전체를 `/app`에 두므로 `serving/matrix.py`도 들어 있다.
 
