@@ -3,6 +3,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "training"))
@@ -49,6 +50,22 @@ class ReadIds(unittest.TestCase):
     def test_dry_run_needs_no_bigquery(self):
         p = self.write("1.json", json.dumps({"reader_ids": [A]}))
         E.main(["--dry-run", "--reason", "test", str(p)])
+
+    def test_empty_lists(self):
+        empty = self.write("smoke-exclusions.json", json.dumps({"reader_ids": []}))
+        header = self.write("h.csv", "reader_id\n")
+        self.assertEqual(E.read_ids(empty), [])
+        self.assertEqual(E.read_ids(header), [])
+        full = self.write("1.json", json.dumps({"reader_ids": [A]}))
+        self.assertEqual(E.collect([empty, full, header]), [(A, "1.json")])
+        with self.assertRaises(ValueError):
+            E.read_ids(self.write("bad.json", json.dumps({"reader_ids": A})))
+
+    def test_empty_input_never_touches_bigquery(self):
+        # GCP_PROJECT_ID 없이도 끝나야 한다: 빈 목록이면 BigQuery 클라이언트를 만들기 전에 멈춘다.
+        empty = self.write("smoke-exclusions.json", json.dumps({"reader_ids": []}))
+        with mock.patch.dict("os.environ", {}, clear=True):
+            E.main(["--reason", "test", str(empty)])
 
     def test_merge_only_inserts_new_readers(self):
         self.assertIn("WHEN NOT MATCHED THEN", E.MERGE)

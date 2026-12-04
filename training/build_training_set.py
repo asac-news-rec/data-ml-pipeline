@@ -33,11 +33,14 @@ NOT_ENOUGH_CLICKS = 99   # training/train_lgbm.py, dags/train_pctr.py와 같다
 #    training/excluded_readers.py로 올린다. 피처(Feast)에는 계속 남는다.
 #  - 수집기 독자: actions에 source='simulator'가 있지만 served는 실제 /v1/recommend가 남긴 행
 #    (model_version이 'simulator'가 아님). train_include_simulator와 상관없이 항상 뺀다.
+#    simulator action이 학습 창 앞에만 있어도 빠지도록 action은 창 시작 전 날짜까지 모두 본다.
+#    action이 한 번도 없는 독자(노출만 받고 전송 실패)는 이 조건으로 못 잡는다. 그래서 수집기 독자는
+#    수집 전에 excluded_readers에 등록한다(training/README.md).
 # DML 가상 독자(ingest/simulate_readers.py)는 served model_version='simulator'라 기존처럼 @include_simulator가 정한다.
 QUERY = """
 WITH collector_readers AS (
   SELECT DISTINCT reader_id FROM `{clean}.actions`
-  WHERE event_date BETWEEN @first_date AND @action_last_date AND source = 'simulator'
+  WHERE event_date <= @action_last_date AND source = 'simulator'
     AND reader_id IS NOT NULL   -- NULL이 있으면 IN이 NULL을 내서 모든 행이 빠진다
 )
 SELECT s.impression_id, s.reader_id, s.article_id, s.served_at AS event_timestamp, s.position,

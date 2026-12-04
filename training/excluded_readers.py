@@ -60,6 +60,8 @@ def read_ids(path: Path) -> list[str]:
         data = json.loads(text)
         if "reader_ids" in data:
             ids = data["reader_ids"]
+            if not isinstance(ids, list):
+                raise ValueError(f"{path.name}: reader_ids가 배열이 아니다")
         elif "readers" in data:
             ids = [r["reader_id"] for r in data["readers"]]
         else:
@@ -94,6 +96,11 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit("--reason이 비어 있다")
     rows = collect(args.files)
     print(f"파일 {len(args.files)}개, reader_id {len(rows):,}명")
+    if not rows:
+        # 실패한 시험의 제외 파일은 reader_ids가 빈 배열일 수 있다. 빈 STRUCT 배열은 BigQuery가
+        # 필드 타입을 몰라 거부하므로, 표를 건드리기 전에 끝낸다.
+        print("넣을 reader_id가 없다. BigQuery에 쓰지 않는다.")
+        return
     if args.dry_run:
         return
     if not os.environ.get("GCP_PROJECT_ID"):
