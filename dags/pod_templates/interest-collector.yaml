@@ -1,0 +1,43 @@
+# Proposed names; infra must provision these before the first manual run.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: interest-reader-collector
+spec:
+  restartPolicy: Never
+  serviceAccountName: behavior-collector
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 60
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: base
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+      resources:
+        requests: {cpu: 250m, memory: 512Mi}
+        limits: {cpu: '1', memory: 1Gi}
+      volumeMounts:
+        - {name: collection, mountPath: /collection}
+        - {name: key, mountPath: /var/run/collector-key, readOnly: true}
+        - {name: tmp, mountPath: /tmp}
+  volumes:
+    - name: collection
+      persistentVolumeClaim: {claimName: behavior-collector-state}
+    - name: key
+      secret:
+        secretName: behavior-collector-key
+        defaultMode: 0440
+        items:
+          - {key: state.key, path: state.key}
+    - name: tmp
+      emptyDir:
+        sizeLimit: 128Mi
