@@ -30,6 +30,17 @@ class ModelLoad(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.load(list(reversed(feature_names())))
 
+    def test_legacy_position_model_loads(self):
+        """position 열이 앞에 있는 옛 모델(pctr v1~v4)도 읽고, 그 열 순서를 기억한다."""
+        legacy = ["position"] + feature_names()
+        model = self.load(legacy)
+        self.assertEqual(model.feature_names, legacy)
+
+    def test_position_in_wrong_place_fails(self):
+        names = feature_names()
+        with self.assertRaises(RuntimeError):
+            self.load(names[:3] + ["position"] + names[3:])
+
     def load_mlflow(self, loaded, names):
         import sys
         import types

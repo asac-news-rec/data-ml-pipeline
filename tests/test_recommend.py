@@ -102,7 +102,7 @@ class Recommend(unittest.TestCase):
             self.fetched.append((reader_id, candidates, request_time, positions))
             return candidates
         self.patches = [patch.object(A, "fetch_online", side_effect=fetch),
-                        patch.object(A, "to_matrix", side_effect=lambda ids: ids)]
+                        patch.object(A, "to_matrix", side_effect=lambda ids, names=None: ids)]
         for p in self.patches:
             p.start()
         A.app.state.model.predict.side_effect = scores_by_id

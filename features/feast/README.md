@@ -139,7 +139,7 @@ apply가 실패했는데 DAG가 켜져 있으면 다음 materialize가 옛 정�
 
 - 피처 행 시각 = 사건 시각 + 1µs. 노출과 같은 시각의 사건은 그 노출에 붙지 않는다.
 - `u_emb`는 클릭 때만 바뀐다. 타임 디케이 가중치 `0.5 ** (Δt/24h)`는 분자·분모에 같이 곱해져 약분된다.
-- `position`은 요청값이다. 학습 땐 entity_df 열, 서빙 땐 요청에서 받는다.
+- `position`은 요청값이다. 학습 땐 entity_df 열, 서빙 땐 요청에서 받는다. 모델 입력에서는 뺐다(`serving/matrix.py`). Feast 정의에는 남겨 두어, 이미 떠 있는 추론 서버와 registry가 그대로 맞는다.
 - label(11/15 멘토링): PCTR = P(click | impression). impression마다 `article_open`이 있으면 1, 없으면 0이다. 화면에 안 보인 impression(exposure 없음)도 0으로 넣는다. exposure 기준(11/15 이전)은 유효 노출이 있는 impression만 썼다.
 - `exposures.parquet`의 `exposed`는 분석용이다. `training_set.parquet`에서는 뺀다. 모델 입력으로 쓰지 않는다.
 - fraud click(11/15 멘토링): 그 impression의 첫 exposure(없으면 `served_at`) 뒤 0.1초 안 `article_open`은 사람이 누른 클릭이 아니므로 label과 피처에서 뺀다. `prepare_sources.remove_fraud_clicks()`가 맡고, [임시] 실서비스에서는 정제 단계가 맡는다.

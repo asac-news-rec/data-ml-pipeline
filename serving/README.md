@@ -84,7 +84,8 @@ curl -X POST localhost:8080/v1/rank -H 'content-type: application/json' -d '{
 
 ## 설계 메모
 
-- 모델 입력은 일반 9 + `u_emb` 768 + `a_emb` 768 = 1,545열이다. `position`은 요청 후보 순서를 1부터 센다.
+- 모델 입력은 일반 8 + `u_emb` 768 + `a_emb` 768 = 1,544열이다. `position`(노출 자리)은 추론 때 알 수 없어 학습과 분포가 달라지므로 피처에서 뺐다(11/29 멘토링).
+- 옛 모델(pctr v1~v4, 1,545열)도 읽는다. `serving/matrix.py`의 `LEGACY_FILL`이 `position` 열을 추론 때 넣던 값 1로 채운다. 모델의 feature 이름·순서가 지금 열이나 옛 열과 다르면 시작할 때 멈춘다.
 - 독자 피처가 전부 없으면 `READER_FEATURES_NOT_FOUND`, 기사 임베딩이 없으면 `ARTICLE_FEATURES_NOT_FOUND`로 `defaulted`에 넣는다.
 - `news-[0-9a-f]{32}` 형식이 아닌 후보는 `UNKNOWN_ARTICLE`로 `unscored`에 넣는다. 실제 기사 ID 형식이 바뀌면 `ARTICLE_ID` 정규식을 고친다.
 - `features_as_of`는 온라인 store의 피처 기준 시각을 읽을 수 있게 되면 바꾼다. 지금은 `request_time`으로 둔다.

@@ -26,7 +26,7 @@ import pandas as pd
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))   # 학습 이미지는 저장소 전체를 /app에 둔다
-from serving.matrix import feature_names, to_matrix  # noqa: E402  (추론 서버와 같은 입력 행렬)
+from serving.matrix import check_names, feature_names, to_matrix  # noqa: E402  (추론 서버와 같은 입력 행렬)
 NOT_PROMOTED, NOT_ENOUGH_CLICKS = 98, 99   # dags/train_pctr.py의 skip_on_exit_code와 같아야 한다
 
 
@@ -105,10 +105,11 @@ def as_booster(loaded):
 
 
 def log_mlflow(model, params: dict, metrics: dict, x_valid, y_valid, max_age_days: float,
-               min_auc: float, max_auc_drop: float, real_data: bool = True) -> bool:
+               min_auc: float, max_auc_drop: float, real_data: bool = True, valid_df=None) -> bool:
     """기록·등록하고 추론 서버가 새 모델을 읽어야 하면 True.
 
     real_data가 False면(실제 로그로 만든 training set이 아니면) 등록만 하고 champion은 옮기지 않는다.
+    valid_df가 있으면 피처 열이 다른 옛 champion(position 열)도 그 모델의 열 순서로 같은 valid를 평가해 기록한다.
     """
     uri = os.environ.get("MLFLOW_TRACKING_URI")
     if not uri:
@@ -132,11 +133,19 @@ def log_mlflow(model, params: dict, metrics: dict, x_valid, y_valid, max_age_day
         champion = None
     if champion is not None:
         loaded = as_booster(mlflow.lightgbm.load_model(f"models:/{name}/{champion.version}"))
-        if loaded.feature_name() != feature_names():
+        names = list(loaded.feature_name())
+        if names != feature_names():
             # 피처 열이 바뀌면 지금 떠 있는 추론 서버 이미지가 새 모델을 못 읽을 수 있다.
             # 등록만 하고 champion은 옮기지 않는다. 새 서빙 이미지를 배포한 뒤 사람이 alias를 옮긴다.
             schema_changed = True
             note = f"champion v{champion.version}과 피처 열이 다르다. "
+            try:
+                check_names(names)
+            except ValueError:
+                names = None
+            if names is not None and valid_df is not None:
+                # 사람이 alias를 옮길 때 볼 수 있게, 옛 champion도 추론 때와 같은 입력으로 같은 valid를 잰다.
+                old = evaluate(loaded, to_matrix(valid_df, names), y_valid)
         else:
             old = evaluate(loaded, x_valid, y_valid)
             age_days = (time.time() - champion.creation_timestamp / 1000) / 86400
@@ -247,7 +256,8 @@ def main() -> None:
                "valid_rows": counts["valid"][0],
                "simulated_rows": int(df["simulated"].sum()) if "simulated" in df else -1}
     if not log_mlflow(final, params, metrics, x_valid, y_valid, args.champion_max_age_days,
-                      args.min_auc, args.max_auc_drop, real_data="simulated" in df):
+                      args.min_auc, args.max_auc_drop, real_data="simulated" in df,
+                      valid_df=df.iloc[valid_idx]):
         sys.exit(NOT_PROMOTED)
 
 

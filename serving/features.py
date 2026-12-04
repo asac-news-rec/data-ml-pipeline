@@ -13,7 +13,10 @@ ARTICLE_ID = re.compile(r"^news-[0-9a-f]{32}$")
 
 def fetch_online(store: FeatureStore, reader_id: str, candidates: list[str], request_time,
                  positions: list[int] | None = None) -> pd.DataFrame:
-    """독자 1명 + 후보 기사 N건의 온라인 피처를 읽는다. position은 후보 순서다."""
+    """독자 1명 + 후보 기사 N건의 온라인 피처를 읽는다.
+
+    position은 Feast 요청 값(exposure_request)이라 채워 보낸다. 모델 피처는 아니다(serving/matrix.py).
+    """
     if positions is None:
         positions = list(range(1, len(candidates) + 1))
     rows = [

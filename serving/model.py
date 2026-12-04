@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .features import feature_names
+from .matrix import check_names
 
 
 def read_gcs(uri: str) -> tuple[str, int]:
@@ -23,6 +23,7 @@ class Model:
         self.source = os.environ.get("MODEL_PATH", "models/lgbm.txt").strip()
         self.model = None
         self.version = "unknown"
+        self.feature_names: list[str] = []
 
     def load(self) -> None:
         import lightgbm as lgb
@@ -52,9 +53,13 @@ class Model:
             self.model = lgb.Booster(model_file=str(path))
             self.version = f"local@{int(path.stat().st_mtime)}"
 
-        # 열 순서가 다르면 점수가 조용히 틀린다. 시작할 때 막는다.
-        if self.model.feature_name() != feature_names():
-            raise RuntimeError("모델 feature 이름·순서가 serving/features.py와 다르다")
+        # 열 순서가 다르면 점수가 조용히 틀린다. 시작할 때 막는다. 옛 열(position) 모델도 읽는다.
+        names = list(self.model.feature_name())
+        try:
+            check_names(names)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        self.feature_names = names
 
     def _mlflow_version(self, client) -> str:
         text = self.uri.removeprefix("models:/")
