@@ -136,10 +136,10 @@ with DAG(
                    "python /app/training/train_lgbm.py --training-set /tmp/training_set.parquet "
                    "--model-out /tmp/lgbm.txt"],
         skip_on_exit_code=[98, 99],
-        # worker 풀(Spot)에서만 띄운다. 고정 노드에는 Airflow·Valkey·MLflow가 있다.
+        # worker 풀에서만 띄운다(infra #96부터 Spot이 아닌 일반 VM). 고정 노드에는 Airflow·Valkey·MLflow가 있다.
         node_selector={"pool": "worker"},
         tolerations=[k8s.V1Toleration(key="workload", operator="Equal", value="worker", effect="NoSchedule")],
-        retries=2,   # Spot 노드는 중간에 회수될 수 있다
+        retries=2,   # 노드 생성 지연·이미지 pull 실패 같은 일시 오류에 다시 돈다
         # worker 풀은 평소 0대라 노드 생성·이미지 pull에 시간이 걸린다(generate_news와 같은 값)
         startup_timeout_seconds=600,
         execution_timeout=timedelta(hours=1),

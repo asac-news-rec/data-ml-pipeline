@@ -42,6 +42,17 @@ class Window(unittest.TestCase):
             self.assertIn(text, B.QUERY)
         self.assertNotIn("SELECT *", B.QUERY)
 
+    def test_query_drops_test_readers_by_reader(self):
+        # 시험 독자는 독자 단위로 뺀다: 클릭 여부(label)와 상관없이 served 행 자체를 거른다(#67).
+        where = B.QUERY.split("WHERE s.served_date", 1)[1]
+        self.assertIn("NOT IN (SELECT reader_id FROM `{clean}.excluded_readers` WHERE reader_id IS NOT NULL)", where)
+        self.assertIn("COALESCE(s.reader_id, '') IN (SELECT reader_id FROM collector_readers)", where)
+        # 수집기 독자 조건은 @include_simulator로 풀리지 않는다.
+        self.assertNotIn("@include_simulator OR COALESCE(s.reader_id", where)
+        collector = B.QUERY.split("collector_readers AS (", 1)[1].split(")", 1)[0]
+        for text in ("source = 'simulator'", "reader_id IS NOT NULL", "event_date BETWEEN"):
+            self.assertIn(text, collector)
+
     def test_entity_frame(self):
         try:
             import pandas as pd

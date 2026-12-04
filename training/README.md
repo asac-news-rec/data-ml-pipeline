@@ -56,5 +56,21 @@ MLflow 서버는 클러스터 안에서만 접근된다. 로컬에서는 `MLFLOW
 
 가상 독자 로그(`model_version='simulator'`)는 기본으로 뺀다. `train_include_simulator=true`일 때만 넣고, 넣은 행 수를 MLflow `simulated_rows`에 남긴다.
 
+시험 독자는 `train_include_simulator`와 상관없이 독자 단위로 뺀다(#67). 그 독자의 클릭·노출·미클릭 행이 모두 빠지고, Feast 피처에는 남는다.
+
+| 무엇 | 어떻게 알아보나 | 넣는 곳 |
+|---|---|---|
+| 표시 없이 들어온 시험 독자(12/1 관심사 독자 100명, 12/1 부하 시험 독자) | `clean.excluded_readers`의 `reader_id` | `training/excluded_readers.py` |
+| 관심사 독자 수집기(frontend #75) | `clean.actions.source='simulator'`인데 served `model_version`이 `simulator`가 아닌 독자 | 로깅 서버가 표시 |
+
+`clean.excluded_readers`에 독자를 넣는 법(목록 파일은 레포에 넣지 않는다):
+
+```bash
+GCP_PROJECT_ID=final-project-513508 python training/excluded_readers.py \
+  --reason "12/1 부하 시험(infra #91)" k6-...-exclusions-v2.json
+```
+
+같은 독자는 다시 넣지 않는다. 표가 없으면 만든다. 학습 쿼리는 이 표를 읽으므로, 처음 배포 전에 한 번 만들어 둬야 한다.
+
 재시작 task는 Airflow 스케줄러 안에서 돈다(LocalExecutor). 스케줄러 계정의 `inference` 네임스페이스 deployment `get`·`patch` 권한이 필요하다.
 추론 서버는 `MODEL_URI=models:/pctr@champion`으로 떠 있어야 한다.
