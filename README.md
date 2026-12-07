@@ -366,3 +366,26 @@ git add README.md dags/generate_news.py dags/pod_templates/news-generator.yaml t
 git diff --cached --stat
 git diff --cached --check
 ```
+
+## 네이버 실제 뉴스 수집 (`collect_naver_news_postgres`)
+
+**[현재 코드 / 운영 배포 전]** `dags/collect_naver_news_postgres.py`는 `@task.kubernetes`로
+backend의 수집기 이미지를 실행합니다. 실행 명령은 `python -m generate.collect_naver`이며,
+수집 로직·분류 JSON·작업 이미지·의존성은 backend의 `generate/`와 루트 uv 설정에서 관리합니다.
+별도 개발 폴더 `news_crawling`은 실행에 필요하지 않습니다.
+
+| Airflow Variable | 용도 |
+| --- | --- |
+| `news_collector_postgres_image` | backend `generate/Dockerfile.naver`로 빌드·업로드한 전체 이미지 주소 또는 digest |
+| `news_collector_text_model` | OpenRouter 텍스트 모델 ID |
+
+기존 LocalExecutor를 유지하며 `airflow` namespace의 `airflow-task` 계정과 기존 Secret Manager
+참조·`cloud-sql-proxy:5432`를 재사용합니다. PVC·Pod YAML은 사용하지 않고 설정은 Python 객체로 정의합니다.
+기사·대기열·재시도·중단 시각은 PostgreSQL에, 이미지 주소는 네이버 원본 URL로 저장합니다.
+DB 테이블·컬럼·인덱스·권한 준비는 infra 소유이며 SQL은 이 저장소에 복사하지 않습니다.
+
+새 DAG는 최초 등록 시 일시 중지됩니다. 기존 `generate_news`를 중지하고 실행 중인 작업이 끝난 뒤
+새 이미지와 Variables를 등록하고 수동 실행을 검증해 활성화합니다. 기존 DAG 파일은 유지합니다.
+한국 시간 매시간 03·17·34·52분, `max_active_runs=1`, `catchup=False`, 회당 최대 50기사,
+요청 간격 2~5초입니다. `max_active_runs=1`은 서로 다른 DAG 사이의 실행을 막지 않으므로
+전환 시 두 DAG를 동시에 활성화하지 않습니다. 롤백 시 새 DAG를 중지하고 실행 종료 후 기존 생성기를 사용합니다.
