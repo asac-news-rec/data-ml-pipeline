@@ -52,7 +52,9 @@ with DAG(
         on_finish_action="delete_pod",
         log_pod_spec_on_failure=False,
     )
-    def collect_news(text_model: str, run_id: str, max_articles: int) -> None:
+    def collect_news(
+        text_model: str, temperature: str, run_id: str, max_articles: int,
+    ) -> None:
         import subprocess
         import sys
 
@@ -60,6 +62,7 @@ with DAG(
             [
                 sys.executable, "-m", "generate.collect_naver",
                 "--text-model", text_model,
+                "--temperature", str(temperature),
                 "--run-id", run_id,
                 "--max-articles", str(max_articles),
                 "--min-delay", "2",
@@ -70,7 +73,8 @@ with DAG(
         )
 
     collect_news(
-        text_model="{{ var.value.news_collector_text_model }}",
+        text_model="{{ var.value.generator_text_model }}",
+        temperature="{{ var.value.generator_temperature }}",
         run_id="{{ dag.dag_id }}:{{ run_id }}",
         max_articles=50,
     )
