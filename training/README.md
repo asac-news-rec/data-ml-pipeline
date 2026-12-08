@@ -111,3 +111,35 @@ GROUP BY 1, 2 ORDER BY 1, 2
 
 재시작 task는 Airflow 스케줄러 안에서 돈다(LocalExecutor). 스케줄러 계정의 `inference` 네임스페이스 deployment `get`·`patch` 권한이 필요하다.
 추론 서버는 `MODEL_URI=models:/pctr@champion`으로 떠 있어야 한다.
+
+## 모델별 하루 CTR (`training/ab_report.py`)
+
+온라인에서 모델 버전별 클릭률을 비교하는 표다. `training/sql/ab_ctr_daily.sql` 하나를 실행한다.
+
+- 노출·클릭·제외 기준은 위 학습 쿼리(`training/build_training_set.py`)와 같다. 노출은 `clean.served` 1행, 클릭은 같은 `impression_id`의 `article_open`이다.
+- 가상 독자(`model_version='simulator'`), `clean.excluded_readers` 독자, 수집기 독자는 항상 뺀다.
+- `date`는 `served_date`(KST)다. 클릭은 `--end-date` 다음 날 action까지 본다. 그래서 오늘 행은 클릭이 덜 들어와 CTR이 낮게 나올 수 있다.
+- `model_version`이 NULL인 행은 backend가 `model_version`을 보내지 않은 노출이다.
+
+```bash
+GCP_PROJECT_ID=final-project-513508 python training/ab_report.py            # 오늘(KST)까지 최근 7일
+GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --dry-run  # 읽을 바이트만 본다
+```
+
+결과 열은 `date`, `model_version`, `impressions`, `clicks`, `ctr`, `readers`(그 날 노출을 받은 독자 수)다.
+
+### A/B arm
+
+추론 서버 응답에는 `ab_arm`이 있다(#85). `clean.served`에는 아직 `ab_arm` 열이 없다. 로그 쪽에서 열이 생기면 `training/sql/ab_ctr_daily.sql`의 SELECT·GROUP BY·ORDER BY에 `s.ab_arm`을 `model_version` 앞에 넣는다.
+
+### Looker Studio 대시보드
+
+1. 아래 명령으로 Looker Studio용 SQL을 뽑는다. 날짜 매개변수가 `@DS_START_DATE`·`@DS_END_DATE`로 바뀌어 있다.
+
+   ```bash
+   GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --print-sql --looker
+   ```
+
+2. Looker Studio → 데이터 추가 → BigQuery → 맞춤 쿼리 → 결제 프로젝트 `final-project-513508`를 고른다.
+3. SQL을 붙여 넣고 **기간 매개변수 사용 설정**을 켠다. 보고서의 기간 컨트롤이 `served_date` 범위가 된다.
+4. 차트는 시계열로 두고 측정기준 `date`, 분류 측정기준 `model_version`을 쓴다. 여러 날을 묶어 볼 때는 `ctr`을 평균하지 말고 계산된 필드 `SUM(clicks) / SUM(impressions)`를 쓴다.
