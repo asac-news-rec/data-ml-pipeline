@@ -1,0 +1,111 @@
+"""[파이프라인 구간: 학습 데이터 → 모델 학습] 학습 전에 training set이 평소 모양인지 검사한다.
+
+training/train_lgbm.py가 parquet을 읽은 직후(클릭 부족 검사 뒤, 학습 전) 부른다.
+기준을 하나라도 벗어나면 DataQualityError를 낸다. 학습 Pod가 종료 코드 1로 끝나므로
+MLflow 등록도 champion 교체도 일어나지 않고, Airflow train_pctr task는 failed가 된다.
+
+기준값은 12/1~12/8 02:30 KST 실행 8번을 운영 BigQuery에서 다시 잰 값(행·클릭·독자·기사 수)과,
+그중 3번(12/1·12/6·12/8)을 같은 코드로 실제 training set까지 만들어 잰 null 비율에서 정했다.
+근거 표는 training/README.md 「학습 전 데이터 품질 검사」. 가상 독자 포함(train_include_simulator=true) 기준이다.
+"""
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # 학습 이미지는 저장소 전체를 /app에 둔다
+from serving.matrix import is_missing  # noqa: E402  (학습 행렬과 같은 결측 기준: None, NaN, 빈 배열)
+
+# 비어 있으면 안 되는 열. 상류(clean.served·Feast)가 깨진 것이다.
+REQUIRED = ["reader_id", "article_id", "event_timestamp", "label", "split", "position", "hour"]
+# 피처 열별 null 비율 상한. hist_clicks·hist_exposures·already_*는 null이 '0번'이라 검사하지 않는다.
+MAX_NULL = {
+    # 기사 피처(article_profile). 8번 모두 0~0.04%였다. 기사 임베딩·메타가 빠지면 커진다.
+    "a_emb": 0.05, "category": 0.05, "article_age_h": 0.05,
+    # 독자 피처(reader_profile). 클릭 전 독자(cold)라 null이 많다: 12/1 57.5%(피처가 쌓이기 시작한 때), 12/6·12/8 14.8~18.4%.
+    # 전부(100%) null이면 원천 표가 깨진 것이다.
+    "u_emb": 0.8, "hours_since_last_click": 0.8,
+}
+
+
+@dataclass(frozen=True)
+class Limits:
+    min_rows: int = 5_000          # 관측 최소 10,906(12/1, 학습 창이 짧던 날)의 약 절반
+    min_valid_rows: int = 3_000    # 관측 valid 6,951~8,726의 약 40%. 하루 로그가 끊기면 여기서 걸린다
+    min_readers: int = 100         # 관측 193~219명의 약 절반
+    min_articles: int = 200        # 관측 506~2,448개
+    min_ctr: float = 0.01          # 관측 클릭 비율 train 4.10~4.75%, valid 3.27~4.25%(가상 독자 포함). 각각 본다
+    max_ctr: float = 0.20
+    max_null: dict = field(default_factory=lambda: dict(MAX_NULL))
+
+
+class DataQualityError(RuntimeError):
+    """training set이 기준을 벗어났다. 학습을 멈춘다."""
+
+
+def null_ratio(column: pd.Series) -> float:
+    if column.empty:
+        return 0.0
+    if column.dtype == object:
+        return float(column.map(is_missing).mean())
+    return float(column.isna().mean())
+
+
+def measure(df: pd.DataFrame) -> dict:
+    """검사에 쓰는 값. 통과 여부와 상관없이 로그·MLflow에 남긴다."""
+    valid = df["split"] == "valid"
+    label = pd.to_numeric(df["label"], errors="coerce")
+    stats = {
+        "rows": len(df),
+        "valid_rows": int(valid.sum()),
+        "readers": int(df["reader_id"].nunique()),
+        "articles": int(df["article_id"].nunique()),
+        "train_ctr": float(label[~valid].mean()) if (~valid).any() else float("nan"),
+        "valid_ctr": float(label[valid].mean()) if valid.any() else float("nan"),
+    }
+    for col in REQUIRED + list(MAX_NULL):
+        if col in df:
+            stats[f"null_{col}"] = null_ratio(df[col])
+    return stats
+
+
+def problems(df: pd.DataFrame, stats: dict, limits: Limits) -> list[str]:
+    """기준을 벗어난 항목을 사람이 읽을 문장으로 돌려준다. 비어 있으면 통과다."""
+    out = []
+    for key, low in [("rows", limits.min_rows), ("valid_rows", limits.min_valid_rows),
+                     ("readers", limits.min_readers), ("articles", limits.min_articles)]:
+        if stats[key] < low:
+            out.append(f"{key} {stats[key]:,} < 최소 {low:,}")
+    for key in ("train_ctr", "valid_ctr"):
+        ctr = stats[key]
+        if not limits.min_ctr <= ctr <= limits.max_ctr:   # NaN도 여기서 걸린다
+            out.append(f"{key} {ctr:.4f}가 범위 [{limits.min_ctr}, {limits.max_ctr}] 밖")
+    labels = set(pd.unique(df["label"].dropna()))
+    if not labels <= {0, 1}:
+        out.append(f"label에 0·1 말고 다른 값이 있다: {sorted(labels)[:5]}")
+    for col in REQUIRED + list(limits.max_null):
+        if col not in df:
+            out.append(f"{col} 열이 없다")
+            continue
+        ratio, cap = stats[f"null_{col}"], limits.max_null.get(col, 0.0)
+        if ratio > cap:
+            out.append(f"{col} null 비율 {ratio:.2%} > 상한 {cap:.0%}")
+    return out
+
+
+def check(df: pd.DataFrame, limits: Limits | None = None) -> dict:
+    """측정값을 출력하고, 기준을 벗어나면 이유를 모두 출력한 뒤 DataQualityError를 낸다."""
+    limits = limits or Limits()
+    stats = measure(df)
+    print("데이터 품질: " + ", ".join(
+        f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v:,}" for k, v in stats.items()))
+    found = problems(df, stats, limits)
+    if found:
+        for line in found:
+            print(f"데이터 품질 실패: {line}")
+        raise DataQualityError("training set이 품질 기준을 벗어나 학습하지 않는다: " + "; ".join(found))
+    print("데이터 품질 검사 통과")
+    return stats

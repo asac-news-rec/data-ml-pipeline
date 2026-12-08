@@ -2,6 +2,7 @@
 import importlib.util
 import io
 import json
+import sys
 import unittest
 import urllib.error
 from pathlib import Path
@@ -13,8 +14,9 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest(f"airflow가 없다: {exc}")
 
-spec = importlib.util.spec_from_file_location(
-    "train_pctr", Path(__file__).resolve().parents[1] / "dags" / "train_pctr.py")
+DAGS = Path(__file__).resolve().parents[1] / "dags"
+sys.path.insert(0, str(DAGS))   # Airflow처럼 DAG 폴더를 sys.path에 둔다(slack_alert import)
+spec = importlib.util.spec_from_file_location("train_pctr", DAGS / "train_pctr.py")
 T = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(T)
 
@@ -94,6 +96,12 @@ class Dag(unittest.TestCase):
         self.assertEqual(result.upstream_task_ids, {"train_pctr"})
         self.assertEqual(result.trigger_rule, "all_success")   # train 실패 → upstream_failed, skip → skip
         self.assertEqual({t.task_id for t in T.dag.leaves}, {"restart_inference_server", "train_result"})
+
+    def test_every_task_alerts_slack_on_failure(self):
+        for task in T.dag.tasks:
+            callbacks = task.on_failure_callback
+            callbacks = callbacks if isinstance(callbacks, list) else [callbacks]
+            self.assertIn(T.slack_alert.notify_failure, callbacks, task.task_id)
 
 
 def http_error(code, error_code=None):

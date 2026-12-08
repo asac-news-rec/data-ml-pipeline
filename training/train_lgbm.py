@@ -13,6 +13,8 @@ training set에 simulated 열이 없으면(build_training_set.py가 만든 것�
 등록만 하고 champion은 옮기지 않는다.
 종료 코드: 0 = 끝(champion을 바꿨거나 MLflow 없음), 98 = champion 유지, 99 = 클릭 부족.
 98·99는 Airflow가 skipped로 보고 추론 서버 재시작을 건너뛴다.
+클릭이 충분해도 training set이 품질 기준(training/data_quality.py)을 벗어나면 학습 전에
+DataQualityError로 멈춘다(종료 코드 1). MLflow 등록·champion 교체 없이 Airflow task가 failed가 된다.
 """
 import argparse
 import os
@@ -27,6 +29,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))   # 학습 이미지는 저장소 전체를 /app에 둔다
 from serving.matrix import feature_names, to_matrix  # noqa: E402  (추론 서버와 같은 입력 행렬)
+import data_quality  # noqa: E402  (같은 training/ 폴더)
 NOT_PROMOTED, NOT_ENOUGH_CLICKS = 98, 99   # dags/train_pctr.py의 skip_on_exit_code와 같아야 한다
 
 
@@ -181,6 +184,8 @@ def main() -> None:
                         help="새 모델 valid AUC가 이보다 낮으면 어떤 경우에도 champion으로 올리지 않는다")
     parser.add_argument("--max-auc-drop", type=float, default=0.02,
                         help="champion이 오래됐을 때 허용하는 champion 대비 AUC 하락 폭")
+    parser.add_argument("--skip-quality-check", action="store_true",
+                        help="데이터 품질 검사를 건너뛴다(로컬 가짜 로그 실험용. 운영 DAG는 쓰지 않는다)")
     args = parser.parse_args()
 
     df = pd.read_parquet(args.training_set)
@@ -195,6 +200,8 @@ def main() -> None:
     if any(c < args.min_clicks or c == n for n, c in counts.values()):
         print(f"클릭이 부족하다(각 {args.min_clicks}건 필요). 학습하지 않는다.")
         sys.exit(NOT_ENOUGH_CLICKS)
+    # 클릭 부족(99, skip)이 아닌데 모양이 평소와 다르면 실패로 멈춘다. MLflow에 닿기 전이라 champion은 그대로다.
+    quality = {} if args.skip_quality_check else data_quality.check(df)
 
     chosen = sample_negatives(y, np.flatnonzero(fit), args.seed)
     print(f"negative sampling 뒤 fit {len(chosen):,}행 (클릭 {int(y[chosen].sum()):,})")
@@ -246,6 +253,7 @@ def main() -> None:
                "negative_ratio": 1, "fit_rows": len(chosen), "calib_rows": counts["calib"][0],
                "valid_rows": counts["valid"][0],
                "simulated_rows": int(df["simulated"].sum()) if "simulated" in df else -1}
+    params |= {f"dq_{k}": v for k, v in quality.items()}
     if not log_mlflow(final, params, metrics, x_valid, y_valid, args.champion_max_age_days,
                       args.min_auc, args.max_auc_drop, real_data="simulated" in df):
         sys.exit(NOT_PROMOTED)

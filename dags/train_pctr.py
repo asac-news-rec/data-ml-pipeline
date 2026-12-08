@@ -4,6 +4,8 @@ train_pctr Pod 하나가 training set을 만들고 바로 학습한다(파일을
 종료 코드 98(champion 유지)·99(클릭 부족)는 skipped가 된다.
 restart_inference_server는 학습 결과와 상관없이(trigger_rule=all_done) 매번 돈다.
 학습이 실패하면 train_result가 upstream_failed가 되어 DAG run은 실패로 남는다.
+training set이 품질 기준(training/data_quality.py)을 벗어나도 학습 Pod가 종료 코드 1로 실패한다(champion 그대로).
+task가 최종 실패하면 slack_alert.notify_failure가 Variable slack_webhook_url로 Slack에 알린다(없으면 건너뜀).
 MLflow pctr@champion 버전과 추론 서버 Deployment의 annotation(news-rec/champion-version)이 다를 때만 재시작한다.
 그래서 alias를 옮긴 직후 Pod가 죽거나 재시작이 실패해도, 다음 실행(재시도·다음 날)이 다시 맞춘다.
 추론 서버는 시작할 때만 models:/pctr@champion을 읽으므로 재시작해야 새 모델이 나간다.
@@ -14,7 +16,8 @@ Airflow Variables:
   train_include_simulator(기본 false. 가상 독자 로그로도 학습할 때만 true),
   data_valid_from(선택. 이 시각 이후 로그만 학습·피처에 쓴다. build_feast_sources와 같은 값.
     바꿀 때는 02:00 KST build_feast_sources 실행 전에 바꿔야 원천 표가 먼저 새 값으로 다시 만들어진다), train_days(기본 14), clean_bq_dataset(기본 clean), valkey_host, inference_namespace(기본 inference),
-  inference_deployment(기본 inference-server)
+  inference_deployment(기본 inference-server),
+  slack_webhook_url(선택. 실패 알림을 보낼 Slack Incoming Webhook 주소. dags/slack_alert.py)
   inference_namespace·inference_deployment를 바꾸면 RBAC(airflow-restart-inference)의 대상도 같이 바꿔야 한다.
 """
 import json
@@ -33,6 +36,8 @@ from airflow.providers.standard.operators.python import PythonOperator
 from airflow.sdk import DAG
 from airflow.timetables.interval import CronDataIntervalTimetable
 from kubernetes.client import models as k8s
+
+import slack_alert   # 같은 dags/ 폴더. Airflow 3가 DAG 번들 폴더(dags_folder)를 sys.path에 넣는다
 
 NAMESPACE = os.environ.get("FEAST_WORK_NAMESPACE", "airflow")
 SERVICE_ACCOUNT = os.environ.get("FEAST_WORK_SERVICE_ACCOUNT", "airflow-task")
@@ -122,7 +127,8 @@ with DAG(
     schedule=CronDataIntervalTimetable("30 17 * * *", timezone="UTC"),
     catchup=False,
     max_active_runs=1,
-    default_args={"retries": 1, "retry_delay": timedelta(minutes=10)},
+    default_args={"retries": 1, "retry_delay": timedelta(minutes=10),
+                  "on_failure_callback": slack_alert.notify_failure},
     tags=["train", "pctr"],
 ) as dag:
     check = PythonOperator(task_id="check_config", python_callable=check_config)

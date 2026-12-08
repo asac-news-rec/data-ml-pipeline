@@ -53,6 +53,7 @@ MLflow 서버는 클러스터 안에서만 접근된다. 로컬에서는 `MLFLOW
 | 0 | champion을 바꿨다 | 추론 서버 재시작 |
 | 98 | 새 모델이 더 낫지 않다 | skipped |
 | 99 | 클릭이 부족하다 | skipped |
+| 1 | 데이터 품질 검사 실패(아래) 등 오류 | failed, Slack 알림. champion 그대로 |
 
 가상 독자 로그(`model_version='simulator'`)는 기본으로 뺀다. `train_include_simulator=true`일 때만 넣고, 넣은 행 수를 MLflow `simulated_rows`에 남긴다.
 
@@ -107,7 +108,60 @@ WHERE event_date >= DATE_SUB(CURRENT_DATE('Asia/Seoul'), INTERVAL 14 DAY)
 GROUP BY 1, 2 ORDER BY 1, 2
 ```
 
-- 알림: 지금 DML DAG에는 Slack 알림이 없다. 그래서 위 숫자를 학습 로그에 따로 남기고 줄어든 비율로 알리는 일은 #73에서 한다.
+- 알림: `train_pctr` task가 실패하면 Slack 알림이 간다(아래 「실패 알림」). 전날 대비 줄어든 비율로 알리는 일은 #73에서 한다.
+
+### 학습 전 데이터 품질 검사 (`training/data_quality.py`)
+
+`train_lgbm.py`가 training set을 읽고 클릭 부족 검사(99)를 통과한 뒤, 학습 전에 검사한다.
+기준을 하나라도 벗어나면 이유를 모두 `데이터 품질 실패: ...` 줄로 남기고 `DataQualityError`로 멈춘다.
+
+- 학습 Pod는 종료 코드 1로 끝나고 `train_pctr` task는 failed가 된다. 학습 Pod의 `retries=2` 때문에 3번 돌고 3번 모두 같은 이유로 멈춘다.
+- 학습·MLflow 등록 전에 멈추므로 champion은 바뀌지 않는다. `restart_inference_server`는 champion과 서빙 버전이 같아 skip한다.
+- 통과하면 측정값을 `데이터 품질: ...` 줄과 MLflow param `dq_*`로 남긴다.
+- 로컬 가짜 로그 실험은 `--skip-quality-check`로 건너뛴다. 운영 DAG는 쓰지 않는다.
+
+| 검사 | 기준 | 관측값(12/1~12/8 실행) | 이 기준이 잡는 것 |
+|---|---|---|---|
+| 행 수 | 5,000 이상 | 10,906 ~ 64,523 | 로그 적재·정제가 멈춤 |
+| valid 행 수 | 3,000 이상 | 6,951 ~ 8,726 | 최근 하루 로그가 끊김 |
+| 독자 수 | 100명 이상 | 193 ~ 219 | 제외 규칙이 독자를 너무 많이 뺌 |
+| 기사 수 | 200개 이상 | 506 ~ 2,448 | 기사 수집이 멈춤 |
+| 클릭 비율(train·valid 각각) | 1% ~ 20% | train 4.10 ~ 4.75%, valid 3.27 ~ 4.25% | 클릭 로그 끊김, label join 중복 |
+| label 값 | 0·1만 | 0·1 | label 계산 오류 |
+| `reader_id`·`article_id`·`event_timestamp`·`label`·`split`·`position`·`hour` null | 0% | 0% | `clean.served` 깨짐 |
+| `a_emb`·`category`·`article_age_h` null | 5% 이하 | 0 ~ 0.05% | 기사 임베딩·메타 누락 |
+| `u_emb`·`hours_since_last_click` null | 80% 이하 | 14.8 ~ 57.5% | `reader_profile` 원천 표 깨짐(100%) |
+
+관측값을 잰 방법(12/8):
+
+- 행·클릭·독자·기사 수는 12/1~12/8 02:30 KST 실행 8번의 학습 창을 운영 BigQuery `clean.served`·`clean.actions`·`clean.excluded_readers`로 다시 쟀다.
+  학습 쿼리와 같은 조건이다(`train_include_simulator=true`, `DATA_VALID_FROM=2026-11-27T06:00Z`, `TRAIN_DAYS=14`).
+  12/7 실행 값 56,969행은 #75에 적힌 운영 로그 값과 같다.
+- null 비율은 그중 12/1·12/6·12/8 실행을 `training/build_training_set.py`로 실제 training set까지 만들어 쟀다(Feast 임시 표는 `dev_yoonmo`).
+
+| 실행(KST) | 행 | valid 행 | 클릭 | 독자 | 기사 | train CTR | valid CTR | `u_emb` null | `category` null |
+|---|---|---|---|---|---|---|---|---|---|
+| 12/1 | 10,906 | 7,452 | 481 | 193 | 506 | 4.75% | 4.25% | 57.47% | 0% |
+| 12/2 | 19,632 | 8,726 | 820 | 210 | 789 | | | | |
+| 12/3 | 27,740 | 8,108 | 1,152 | 216 | 1,013 | | | | |
+| 12/4 | 35,084 | 7,344 | 1,467 | 216 | 1,301 | | | | |
+| 12/5 | 42,472 | 7,388 | 1,748 | 216 | 1,589 | | | | |
+| 12/6 | 49,423 | 6,951 | 2,036 | 216 | 1,877 | 4.12% | 4.14% | 18.40% | 0% |
+| 12/7 | 56,969 | 7,546 | 2,334 | 216 | 2,162 | | | | |
+| 12/8 | 64,523 | 7,554 | 2,581 | 219 | 2,448 | 4.10% | 3.27% | 14.77% | 0.05% |
+
+⚠️ 기준은 가상 독자를 넣는 지금 설정(`train_include_simulator=true`, 행의 92 ~ 99%가 가상 독자) 기준이다.
+실제 독자만 쓰면 클릭 비율이 0.16 ~ 0.63%라 클릭 비율 하한(1%)에 걸린다. 그 설정으로 바꿀 때는 `training/data_quality.py`의 `Limits`를 같이 고친다.
+기준은 데이터가 쌓이면 다시 잰다(학습 창이 14일을 다 채우면 행 수가 약 10만 행에서 멈춘다).
+
+### 실패 알림 (Slack)
+
+`dags/train_pctr.py`의 모든 task는 최종 실패하면 `dags/slack_alert.py`의 `notify_failure`로 Slack Incoming Webhook에 알린다.
+재시도 전 실패에는 보내지 않는다. 글에는 dag·task·run·시도 횟수·오류 첫 500자·Airflow 로그 주소가 들어간다.
+
+- 주소는 Airflow Variable `slack_webhook_url`에서 읽는다. 없거나 비어 있으면 알림 없이 넘어간다.
+- `apache-airflow-providers-slack`을 쓰지 않고 표준 라이브러리 `urllib`로 보낸다. 보내기가 실패해도 task 상태는 바뀌지 않는다.
+- 다른 DAG에 붙일 때는 `import slack_alert` 뒤 `default_args`에 `"on_failure_callback": slack_alert.notify_failure`를 넣는다.
 
 재시작 task는 Airflow 스케줄러 안에서 돈다(LocalExecutor). 스케줄러 계정의 `inference` 네임스페이스 deployment `get`·`patch` 권한이 필요하다.
 추론 서버는 `MODEL_URI=models:/pctr@champion`으로 떠 있어야 한다.
