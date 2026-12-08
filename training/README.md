@@ -19,6 +19,7 @@ uv run --frozen --extra train python training/train_lgbm.py \
 - sampling 때문에 커진 확률은 `calib`으로 보정한다(Platt scaling). 보정값은 모델의 leaf 값에 넣어서 `predict()`가 보정된 pctr을 낸다.
 - early stopping도 `calib`으로 하고, 최종 점수는 `valid`로만 잰다.
 - `fit`·`calib`·`valid` 중 하나라도 클릭이 20건(`--min-clicks`)보다 적으면 학습하지 않고 종료 코드 99로 끝난다.
+  단, `valid`에 impression이나 클릭이 0건이면 정상적인 저트래픽이 아니라 수집 중단으로 보고 종료 코드 97로 실패한다(아래 「학습 전 데이터 품질 검사」).
 - cold `u_emb`는 NaN으로 두고 LightGBM의 결측 처리에 맡긴다.
 
 ## MLflow (선택)
@@ -52,8 +53,9 @@ MLflow 서버는 클러스터 안에서만 접근된다. 로컬에서는 `MLFLOW
 |---|---|---|
 | 0 | champion을 바꿨다 | 추론 서버 재시작 |
 | 98 | 새 모델이 더 낫지 않다 | skipped |
-| 99 | 클릭이 부족하다 | skipped |
-| 1 | 데이터 품질 검사 실패(아래) 등 오류 | failed, Slack 알림. champion 그대로 |
+| 99 | 클릭이 부족하다(valid 클릭은 1건 이상) | skipped |
+| 97 | 데이터 품질 실패: 수집 중단 또는 품질 기준 위반(아래) | 재시도 없이 failed, Slack 알림. champion 그대로 |
+| 1 | 그 밖의 오류(BigQuery·Feast·MLflow 등) | retries(2번) 뒤 failed, Slack 알림. champion 그대로 |
 
 가상 독자 로그(`model_version='simulator'`)는 기본으로 뺀다. `train_include_simulator=true`일 때만 넣고, 넣은 행 수를 MLflow `simulated_rows`에 남긴다.
 
@@ -112,10 +114,15 @@ GROUP BY 1, 2 ORDER BY 1, 2
 
 ### 학습 전 데이터 품질 검사 (`training/data_quality.py`)
 
-`train_lgbm.py`가 training set을 읽고 클릭 부족 검사(99)를 통과한 뒤, 학습 전에 검사한다.
-기준을 하나라도 벗어나면 이유를 모두 `데이터 품질 실패: ...` 줄로 남기고 `DataQualityError`로 멈춘다.
+두 단계로 본다. 둘 다 이유를 `데이터 품질 실패: ...` 줄로 남기고 종료 코드 97로 끝난다.
 
-- 학습 Pod는 종료 코드 1로 끝나고 `train_pctr` task는 failed가 된다. 학습 Pod의 `retries=2` 때문에 3번 돌고 3번 모두 같은 이유로 멈춘다.
+1. 수집 중단(`collection_stopped`): 클릭 부족 검사(99)보다 먼저 본다. `build_training_set.py`(Feast 조회 전)와 `train_lgbm.py`가 같은 함수를 쓴다.
+   valid 구간(최근 24시간)에 impression이 0건이면 `clean.served` 적재, 클릭이 0건이면 `clean.actions` 적재가 멈춘 것으로 본다.
+   클릭이 1건이라도 있으면 정상적인 저트래픽이라 기존대로 99(skip)다. train 구간만 클릭이 0건이어도 99다(최근 로그는 들어오고 있다).
+2. 품질 기준(`check`): 클릭 부족 검사(99)를 통과한 뒤, 학습 전에 아래 표 기준을 본다. 하나라도 벗어나면 `DataQualityError`로 멈춘다.
+
+- `dags/train_pctr.py`의 `TrainPodOperator`가 종료 코드 97을 `AirflowFailException`으로 바꾼다. 같은 데이터라 다시 돌려도 같으므로 `retries=2`가 남아도 재시도하지 않고(BigQuery·Feast 조회를 반복하지 않는다) 바로 failed가 되고 Slack 알림이 한 번 간다.
+- `train_result`는 upstream_failed가 되어 DAG run이 failed로 남는다.
 - 학습·MLflow 등록 전에 멈추므로 champion은 바뀌지 않는다. `restart_inference_server`는 champion과 서빙 버전이 같아 skip한다.
 - 통과하면 측정값을 `데이터 품질: ...` 줄과 MLflow param `dq_*`로 남긴다.
 - 로컬 가짜 로그 실험은 `--skip-quality-check`로 건너뛴다. 운영 DAG는 쓰지 않는다.
@@ -157,7 +164,11 @@ GROUP BY 1, 2 ORDER BY 1, 2
 ### 실패 알림 (Slack)
 
 `dags/train_pctr.py`의 모든 task는 최종 실패하면 `dags/slack_alert.py`의 `notify_failure`로 Slack Incoming Webhook에 알린다.
-재시도 전 실패에는 보내지 않는다. 글에는 dag·task·run·시도 횟수·오류 첫 500자·Airflow 로그 주소가 들어간다.
+재시도 전 실패에는 보내지 않는다. 글은 고정 요약이다: dag·task·run·시도 횟수·Airflow 로그 주소.
+
+- 예외 원문은 보내지 않는다. `KubernetesPodOperator` 예외에는 Pod 이름·설정이 들어가고, Pod 안의 실패 이유(예: `readers 80 < 최소 100`)는 들어가지 않는다.
+- 실패 이유는 로그 주소를 열어 본다. 데이터 품질 실패는 `데이터 품질 실패:` 줄에 있다.
+- 학습 Pod는 `log_pod_spec_on_failure=False`라 실패 예외·로그에 V1Pod 전체를 남기지 않는다.
 
 - 주소는 Airflow Variable `slack_webhook_url`에서 읽는다. 없거나 비어 있으면 알림 없이 넘어간다.
 - `apache-airflow-providers-slack`을 쓰지 않고 표준 라이브러리 `urllib`로 보낸다. 보내기가 실패해도 task 상태는 바뀌지 않는다.

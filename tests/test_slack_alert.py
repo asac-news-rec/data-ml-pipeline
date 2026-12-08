@@ -36,15 +36,28 @@ class Notify(unittest.TestCase):
                 S.notify_failure(context())
             post.assert_not_called()
 
-    def test_posts_message_with_task_and_error(self):
+    def test_posts_fixed_summary_with_log_link(self):
         with variables(" https://hooks.slack.test/x "), patch.object(S, "post") as post:
-            S.notify_failure(context("training set이 품질 기준을 벗어나 학습하지 않는다"))
+            S.notify_failure(context())
         url, text = post.call_args.args
         self.assertEqual(url, "https://hooks.slack.test/x")
         self.assertIn("train_pctr.train_pctr", text)
+        self.assertIn("scheduled__2026-12-07T17:30:00+00:00", text)
         self.assertIn("시도: 3", text)
-        self.assertIn("품질 기준", text)
         self.assertIn("http://airflow/log", text)
+
+    def test_exception_text_is_never_sent(self):
+        """KPO 예외(Pod 이름·V1Pod 설정)와 품질 실패 문구 모두 Slack 글에 들어가지 않는다."""
+        kpo = ("Pod train-pctr-abc123 returned a failure.\nremote_pod: {'spec': {'containers': [{'env': "
+               "[{'name': 'MLFLOW_TRACKING_URI', 'value': 'http://mlflow.mlflow.svc:5000'}]}]}}")
+        for error in (kpo, "training set이 품질 기준을 벗어나 학습하지 않는다: readers 80 < 최소 100"):
+            with variables("https://hooks.slack.test/x"), patch.object(S, "post") as post:
+                S.notify_failure(context(error))
+            text = post.call_args.args[1]
+            for secret in ("train-pctr-abc123", "remote_pod", "MLFLOW_TRACKING_URI", "mlflow.mlflow.svc",
+                           "readers 80", "품질 기준"):
+                self.assertNotIn(secret, text)
+            self.assertEqual(text, S.message(context(None)))   # 예외가 있든 없든 글이 같다
 
     def test_send_or_variable_errors_never_raise(self):
         with variables("https://hooks.slack.test/x"), patch.object(S, "post", side_effect=OSError("down")):
@@ -53,10 +66,10 @@ class Notify(unittest.TestCase):
             S.notify_failure(context())
         post.assert_not_called()
 
-    def test_long_error_is_cut(self):
-        text = S.message(context("x" * 2000))
-        self.assertLess(len(text), S.MAX_ERROR_CHARS + 300)
-        self.assertNotIn("오류", S.message(context(None)))
+    def test_message_without_log_url_still_points_to_logs(self):
+        ctx = context()
+        ctx["ti"].log_url = None
+        self.assertIn("로그에서 확인", S.message(ctx))
 
 
 class Post(unittest.TestCase):

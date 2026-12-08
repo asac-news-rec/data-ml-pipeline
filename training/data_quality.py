@@ -1,8 +1,11 @@
 """[파이프라인 구간: 학습 데이터 → 모델 학습] 학습 전에 training set이 평소 모양인지 검사한다.
 
-training/train_lgbm.py가 parquet을 읽은 직후(클릭 부족 검사 뒤, 학습 전) 부른다.
-기준을 하나라도 벗어나면 DataQualityError를 낸다. 학습 Pod가 종료 코드 1로 끝나므로
-MLflow 등록도 champion 교체도 일어나지 않고, Airflow train_pctr task는 failed가 된다.
+training/train_lgbm.py가 parquet을 읽은 직후 부른다. 두 단계다.
+  1. collection_stopped: 클릭 부족 검사(99, skip)보다 먼저. valid 구간 impression·클릭이 0건이면 수집 중단이다.
+     training/build_training_set.py도 training set을 만들기 전에 같은 함수로 본다.
+  2. check: 클릭 부족 검사 뒤, 학습 전. 기준을 하나라도 벗어나면 DataQualityError를 낸다.
+둘 다 학습 Pod가 종료 코드 97(EXIT_CODE)로 끝난다. MLflow 등록도 champion 교체도 일어나지 않고,
+Airflow train_pctr task는 재시도 없이 failed가 된다(같은 데이터라 다시 돌려도 같다).
 
 기준값은 12/1~12/8 02:30 KST 실행 8번을 운영 BigQuery에서 다시 잰 값(행·클릭·독자·기사 수)과,
 그중 3번(12/1·12/6·12/8)을 같은 코드로 실제 training set까지 만들어 잰 null 비율에서 정했다.
@@ -42,8 +45,28 @@ class Limits:
     max_null: dict = field(default_factory=lambda: dict(MAX_NULL))
 
 
+EXIT_CODE = 97   # 데이터 품질 실패. dags/train_pctr.py의 NO_RETRY_EXIT_CODES와 같아야 한다
+
+
 class DataQualityError(RuntimeError):
     """training set이 기준을 벗어났다. 학습을 멈춘다."""
+
+
+def collection_stopped(df: pd.DataFrame) -> str | None:
+    """로그 수집이 멈췄으면 이유를, 아니면 None을 돌려준다.
+
+    valid 구간(최근 24시간)에 impression이 없거나 클릭이 0건이면 멈춘 것으로 본다.
+    클릭이 조금이라도 있으면 정상적인 저트래픽으로 보고 None이다(클릭 부족은 호출하는 쪽이 99로 skip한다).
+    train 구간만 클릭이 0건이면 None이다. 최근 로그는 들어오고 있다(예: 서비스를 막 시작함).
+    """
+    valid = df["split"] == "valid"
+    if not valid.any():
+        return "valid 구간(최근 24시간) impression이 0건이다. clean.served 적재가 멈췄는지 본다"
+    clicks = int(pd.to_numeric(df.loc[valid, "label"], errors="coerce").fillna(0).sum())
+    if clicks == 0:
+        return (f"valid 구간(최근 24시간) impression {int(valid.sum()):,}건에 클릭이 0건이다. "
+                "clean.actions 적재가 멈췄는지 본다")
+    return None
 
 
 def null_ratio(column: pd.Series) -> float:

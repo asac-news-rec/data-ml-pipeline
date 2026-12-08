@@ -2,10 +2,12 @@
 
 train_pctr Pod 하나가 training set을 만들고 바로 학습한다(파일을 같은 Pod 안에서만 주고받는다).
 종료 코드 98(champion 유지)·99(클릭 부족)는 skipped가 된다.
+종료 코드 97(데이터 품질 실패: 수집 중단이나 품질 기준 위반, training/data_quality.py)은 재시도 없이 failed가 된다.
+같은 데이터로 다시 돌려도 같은 결과라 BigQuery·Feast 조회를 반복하지 않는다. 그 밖의 실패(1 등)는 retries만큼 다시 돈다.
 restart_inference_server는 학습 결과와 상관없이(trigger_rule=all_done) 매번 돈다.
 학습이 실패하면 train_result가 upstream_failed가 되어 DAG run은 실패로 남는다.
-training set이 품질 기준(training/data_quality.py)을 벗어나도 학습 Pod가 종료 코드 1로 실패한다(champion 그대로).
 task가 최종 실패하면 slack_alert.notify_failure가 Variable slack_webhook_url로 Slack에 알린다(없으면 건너뜀).
+Slack에는 고정 요약과 로그 주소만 간다. 실패 이유는 Airflow 로그(Pod 로그의 "데이터 품질 실패:" 줄)에서 본다.
 MLflow pctr@champion 버전과 추론 서버 Deployment의 annotation(news-rec/champion-version)이 다를 때만 재시작한다.
 그래서 alias를 옮긴 직후 Pod가 죽거나 재시작이 실패해도, 다음 실행(재시도·다음 날)이 다시 맞춘다.
 추론 서버는 시작할 때만 models:/pctr@champion을 읽으므로 재시작해야 새 모델이 나간다.
@@ -28,7 +30,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from airflow.exceptions import AirflowException, AirflowSkipException
+from airflow.exceptions import AirflowException, AirflowFailException, AirflowSkipException
 from airflow.models import Variable
 from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
 from airflow.providers.standard.operators.empty import EmptyOperator
@@ -45,6 +47,37 @@ REQUIRED_VARS = ["train_work_image", "gcp_project_id", "feast_registry_path",
                  "feast_bq_temp_dataset", "mlflow_tracking_uri"]
 ROLLOUT_TIMEOUT_S = 600
 VERSION_ANNOTATION = "news-rec/champion-version"
+# training/data_quality.py EXIT_CODE. 다시 돌려도 같은 데이터라 재시도하지 않는다.
+NO_RETRY_EXIT_CODES = {97}
+
+
+def exit_code(remote_pod, container: str) -> int | None:
+    """Pod의 학습 컨테이너 종료 코드. 끝나지 않았거나 Pod가 없으면 None."""
+    statuses = (remote_pod.status.container_statuses if remote_pod and remote_pod.status else None) or []
+    status = next((x for x in statuses if x.name == container), None)
+    terminated = status.state.terminated if status and status.state else None
+    return terminated.exit_code if terminated else None
+
+
+class TrainPodOperator(KubernetesPodOperator):
+    """KubernetesPodOperator와 같고, 종료 코드가 NO_RETRY_EXIT_CODES면 retries가 남아도 바로 failed로 끝낸다.
+
+    KPO는 Pod 실패를 모두 AirflowException으로 내서 retries만큼 다시 돈다. AirflowFailException으로 바꾸면
+    Airflow가 재시도를 건너뛰고 on_failure_callback(Slack 알림)을 바로 부른다.
+    """
+
+    def cleanup(self, pod, remote_pod, xcom_result=None, context=None):
+        try:
+            super().cleanup(pod, remote_pod, xcom_result=xcom_result, context=context)
+        except AirflowSkipException:   # AirflowException의 하위 클래스라 먼저 그대로 보낸다
+            raise
+        except AirflowException as exc:
+            code = exit_code(remote_pod, self.base_container_name)
+            if code in NO_RETRY_EXIT_CODES:
+                raise AirflowFailException(
+                    f"학습 Pod 종료 코드 {code}: 데이터 품질 실패. 재시도하지 않는다. "
+                    "이유는 로그의 '데이터 품질 실패:' 줄에 있다.") from exc
+            raise
 
 
 def check_config(**context) -> None:
@@ -133,7 +166,7 @@ with DAG(
 ) as dag:
     check = PythonOperator(task_id="check_config", python_callable=check_config)
 
-    train = KubernetesPodOperator(
+    train = TrainPodOperator(
         task_id="train_pctr",
         name="train-pctr",
         image="{{ var.value.train_work_image }}",
@@ -141,7 +174,8 @@ with DAG(
         arguments=["python /app/training/build_training_set.py && "
                    "python /app/training/train_lgbm.py --training-set /tmp/training_set.parquet "
                    "--model-out /tmp/lgbm.txt"],
-        skip_on_exit_code=[98, 99],
+        skip_on_exit_code=[98, 99],   # 97은 TrainPodOperator가 재시도 없이 실패시킨다
+        log_pod_spec_on_failure=False,   # 실패 예외에 V1Pod 전체(env·설정)를 넣지 않는다. 이유는 Pod 로그에 있다
         # worker 풀에서만 띄운다(infra #96부터 Spot이 아닌 일반 VM). 고정 노드에는 Airflow·Valkey·MLflow가 있다.
         node_selector={"pool": "worker"},
         tolerations=[k8s.V1Toleration(key="workload", operator="Equal", value="worker", effect="NoSchedule")],

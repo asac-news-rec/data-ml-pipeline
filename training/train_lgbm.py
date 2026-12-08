@@ -11,10 +11,12 @@ champion이 오래됐는데 AUC 하락이 허용 폭 안일 때만 champion alia
 새 모델 AUC가 --min-auc보다 낮으면 어떤 경우에도 옮기지 않는다.
 training set에 simulated 열이 없으면(build_training_set.py가 만든 것이 아니면, 예: 로컬 가짜 로그)
 등록만 하고 champion은 옮기지 않는다.
-종료 코드: 0 = 끝(champion을 바꿨거나 MLflow 없음), 98 = champion 유지, 99 = 클릭 부족.
+종료 코드: 0 = 끝(champion을 바꿨거나 MLflow 없음), 97 = 데이터 품질 실패, 98 = champion 유지, 99 = 클릭 부족.
 98·99는 Airflow가 skipped로 보고 추론 서버 재시작을 건너뛴다.
-클릭이 충분해도 training set이 품질 기준(training/data_quality.py)을 벗어나면 학습 전에
-DataQualityError로 멈춘다(종료 코드 1). MLflow 등록·champion 교체 없이 Airflow task가 failed가 된다.
+97은 학습 전에 멈춘 것이다(training/data_quality.py). MLflow 등록·champion 교체 없이 Airflow task가
+재시도 없이 failed가 되고 Slack 알림이 간다. 두 경우가 있다.
+  - 수집 중단: valid 구간에 impression이나 클릭이 0건이다. 클릭 부족(99) 검사보다 먼저 본다.
+  - 품질 기준 위반: 클릭은 충분한데(99 통과) 행·독자·클릭 비율·null 비율이 기준 밖이다.
 """
 import argparse
 import os
@@ -31,6 +33,7 @@ sys.path.insert(0, str(ROOT))   # 학습 이미지는 저장소 전체를 /app�
 from serving.matrix import feature_names, to_matrix  # noqa: E402  (추론 서버와 같은 입력 행렬)
 import data_quality  # noqa: E402  (같은 training/ 폴더)
 NOT_PROMOTED, NOT_ENOUGH_CLICKS = 98, 99   # dags/train_pctr.py의 skip_on_exit_code와 같아야 한다
+DATA_QUALITY_FAILED = data_quality.EXIT_CODE   # 97. dags/train_pctr.py가 재시도 없이 실패시킨다
 
 
 def split_calibration(df: pd.DataFrame, fraction: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -197,11 +200,20 @@ def main() -> None:
     counts = {k: (int(m.sum()), int(y[m].sum())) for k, m in
               [("fit", fit), ("calib", calib), ("valid", valid)]}
     print("행 수, 클릭 수: " + ", ".join(f"{k} {n:,}/{c:,}" for k, (n, c) in counts.items()))
+    # 수집 중단(valid 클릭 0건)은 클릭 부족(99, skip)보다 먼저 본다. 아니면 조용히 skip되어 알림이 안 간다.
+    stopped = None if args.skip_quality_check else data_quality.collection_stopped(df)
+    if stopped:
+        print(f"데이터 품질 실패: {stopped}")
+        sys.exit(DATA_QUALITY_FAILED)
     if any(c < args.min_clicks or c == n for n, c in counts.values()):
         print(f"클릭이 부족하다(각 {args.min_clicks}건 필요). 학습하지 않는다.")
         sys.exit(NOT_ENOUGH_CLICKS)
     # 클릭 부족(99, skip)이 아닌데 모양이 평소와 다르면 실패로 멈춘다. MLflow에 닿기 전이라 champion은 그대로다.
-    quality = {} if args.skip_quality_check else data_quality.check(df)
+    try:
+        quality = {} if args.skip_quality_check else data_quality.check(df)
+    except data_quality.DataQualityError as exc:
+        print(exc)
+        sys.exit(DATA_QUALITY_FAILED)
 
     chosen = sample_negatives(y, np.flatnonzero(fit), args.seed)
     print(f"negative sampling 뒤 fit {len(chosen):,}행 (클릭 {int(y[chosen].sum()):,})")

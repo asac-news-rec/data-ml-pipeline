@@ -101,28 +101,88 @@ class Checks(unittest.TestCase):
         self.assertGreaterEqual(limits.max_null["category"], 0.0005)
 
 
-class TrainStopsBeforeMlflow(unittest.TestCase):
-    """train_lgbm.main이 품질 실패 때 학습·MLflow 등록 전에 멈추는지 확인한다(champion 교체 없음)."""
+class CollectionStopped(unittest.TestCase):
+    """정상적인 저트래픽(클릭이 조금 있다)과 수집 중단(valid 클릭·impression 0건)을 구분한다."""
 
-    def test_quality_failure_stops_before_training(self):
+    def test_normal_and_low_traffic_are_not_stopped(self):
+        self.assertIsNone(Q.collection_stopped(frame()))
+        self.assertIsNone(Q.collection_stopped(frame(n=60, valid=30, ctr=0.04)))   # valid 클릭 1건
+
+    def test_zero_valid_clicks_is_stopped(self):
+        df = frame()
+        df.loc[df["split"] == "valid", "label"] = 0
+        self.assertIn("clean.actions", Q.collection_stopped(df))
+
+    def test_no_valid_impressions_is_stopped(self):
+        df = frame()
+        self.assertIn("clean.served", Q.collection_stopped(df[df["split"] == "train"]))
+        self.assertIn("clean.served", Q.collection_stopped(df.iloc[0:0]))
+
+    def test_zero_train_clicks_with_recent_clicks_is_not_stopped(self):
+        df = frame()
+        df.loc[df["split"] == "train", "label"] = 0
+        self.assertIsNone(Q.collection_stopped(df))
+
+
+class BuildStopsBeforeFeatures(unittest.TestCase):
+    """build_training_set.py: Feast 조회 전, 수집 중단은 97(failed), train 구간 없음은 99(skip)."""
+
+    def setUp(self):
+        import build_training_set as B
+        self.stop = B.stop_before_features
+
+    def test_codes(self):
+        df = frame()
+        self.assertIsNone(self.stop(df))
+        stopped = df.copy()
+        stopped.loc[stopped["split"] == "valid", "label"] = 0
+        self.assertEqual(self.stop(stopped)[0], Q.EXIT_CODE)
+        self.assertEqual(self.stop(stopped.iloc[0:0])[0], Q.EXIT_CODE)   # 학습 창 전체 impression 0건
+        self.assertEqual(self.stop(df[df["split"] == "valid"])[0], 99)
+
+
+class TrainStopsBeforeMlflow(unittest.TestCase):
+    """train_lgbm.main의 종료 코드. 품질 실패(97)는 학습·MLflow 등록 전에 멈춘다(champion 교체 없음)."""
+
+    def run_main(self, df, min_clicks):
         try:
             import train_lgbm as T
         except ImportError as exc:
             self.skipTest(f"train 묶음이 없다: {exc}")
         import tempfile
-        df = frame(n=200, valid=80, ctr=0.1)   # 클릭은 충분하지만 기본 기준(행 5,000 이상)에 못 미친다
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "ts.parquet"
             df.to_parquet(path, index=False)
             argv = ["train_lgbm.py", "--training-set", str(path), "--model-out", str(Path(tmp) / "m.txt"),
-                    "--min-clicks", "1"]
+                    "--min-clicks", str(min_clicks)]
             with mock.patch.object(sys, "argv", argv), mock.patch.object(T, "log_mlflow") as log, \
-                    mock.patch.object(T, "to_matrix") as matrix, redirect_stdout(io.StringIO()), \
-                    self.assertRaises(Q.DataQualityError):
+                    mock.patch.object(T, "to_matrix") as matrix, redirect_stdout(io.StringIO()) as out, \
+                    self.assertRaises(SystemExit) as ctx:
                 T.main()
             log.assert_not_called()
             matrix.assert_not_called()
             self.assertFalse((Path(tmp) / "m.txt").exists())
+        return ctx.exception.code, out.getvalue()
+
+    def test_quality_failure_exits_97(self):
+        df = frame(n=200, valid=80, ctr=0.1)   # 클릭은 충분하지만 기본 기준(행 5,000 이상)에 못 미친다
+        code, out = self.run_main(df, min_clicks=1)
+        self.assertEqual(code, Q.EXIT_CODE)
+        self.assertIn("데이터 품질 실패: rows", out)
+
+    def test_zero_valid_clicks_fails_before_low_click_skip(self):
+        """valid 클릭 0건은 클릭 부족(99, skip)이 아니라 수집 중단(97, failed)이다."""
+        df = frame(n=200, valid=80, ctr=0.1)
+        df.loc[df["split"] == "valid", "label"] = 0
+        code, out = self.run_main(df, min_clicks=20)
+        self.assertEqual(code, Q.EXIT_CODE)
+        self.assertIn("clean.actions", out)
+
+    def test_low_but_nonzero_clicks_still_skip(self):
+        df = frame(n=200, valid=80, ctr=0.05)   # valid 클릭 4건: 정상적인 저트래픽
+        code, out = self.run_main(df, min_clicks=20)
+        self.assertEqual(code, 99)
+        self.assertIn("클릭이 부족하다", out)
 
 
 if __name__ == "__main__":
