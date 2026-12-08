@@ -69,7 +69,10 @@ uv run --frozen --extra serving python -c "import json; from serving.app import 
 
 - 독자는 `sha256(salt:reader_id) % 100` 버킷으로 arm에 고정된다. 같은 독자는 서버가 여러 대여도, 재시작해도 같은 arm이다.
 - arm 모델은 `MODEL_URI`(`models:/pctr@champion`)의 등록 이름에 arm의 alias를 붙여 읽는다(`models:/pctr@challenger`).
-- 첫 arm(control) 모델을 못 읽으면 서버는 뜨지 않는다. 다른 arm은 alias가 MLflow에 없거나 피처 열이 달라 못 읽으면 첫 arm 모델로 점수를 낸다(경고 로그). MLflow 장애는 시작을 멈춘다.
+- 첫 arm(control) 모델을 못 읽으면 서버는 뜨지 않는다. MLflow 장애도 시작을 멈춘다.
+- 다른 arm은 alias가 MLflow에 없거나 피처 열이 달라 못 읽으면 첫 arm 모델로 점수를 내고 **실험 전체를 끈다**(경고 로그). 첫 배포처럼 `challenger` alias가 아직 없을 때가 이 경우다.
+- 실험을 끈 동안 응답 `ab_arm`과 저장 목록의 arm은 모두 null이다. 두 arm이 같은 모델이라 arm별 집계에 넣으면 차이가 희석되기 때문이다. 대체한 arm만 null로 두면 남은 arm과 비교할 대상이 없어서 전체를 끈다.
+- 상태는 `/v1/model`의 `ab_enabled`, `disabled_reason`, `fallback_arms`로 본다. `challenger`가 생기면 `train_pctr`가 추론 서버를 재시작하고, 재시작 뒤 실험이 켜진다.
 - 응답 `ab_arm`은 독자의 arm, `model_version`은 실제로 점수를 낸 모델이다. 모델별 CTR은 반환 기록의 `model_version`으로 집계한다.
 - 다음 페이지(`cursor`)는 첫 조회 때의 arm·모델을 그대로 쓴다. A/B 배포 전에 저장한 목록(30분 보관)의 다음 페이지는 `ab_arm`이 null(실험 미참여)이다. arm별 집계에서 null은 뺀다.
 - 비율을 환경 변수로 두지 않는다. 부하 시험이든 운영이든 같은 비율로 나뉘게 하려는 것이다(12/5 멘토링). 비율을 바꾸면 이미지를 다시 배포한다.

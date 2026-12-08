@@ -60,22 +60,35 @@ def bucket(salt: str, reader_id: str) -> int:
 class Router:
     """arm 이름 → 모델. pick(reader_id)가 (arm 이름, 모델)을 돌려준다.
 
-    pinned(MODEL_URI 버전 고정 롤백)면 실험을 끈 상태다. pick()은 arm=None(실험 미참여)과 고정 모델을 돌려준다.
+    다음 경우는 실험을 끈 상태다. pick()은 arm=None(실험 미참여)과 첫 arm 모델을 돌려준다.
+    - pinned: MODEL_URI 버전 고정 롤백
+    - fallback_arms: alias가 없거나 피처 열이 달라 첫 arm 모델로 대체한 arm. 한 arm만 null로 두면 그 arm의 독자만
+      빠져 남은 arm과 비교할 대상이 없다. 그래서 하나라도 대체하면 실험 전체를 끈다.
     """
 
-    def __init__(self, config: Config, models: dict, pinned: str | None = None):
+    def __init__(self, config: Config, models: dict, pinned: str | None = None, fallback_arms: tuple = ()):
         self.config = config
         self.models = models
         self.pinned = pinned
+        self.fallback_arms = tuple(fallback_arms)
         # 누적 상한: percent [50, 50]이면 bucket 0~49 → 첫 arm, 50~99 → 둘째 arm
         self.bounds, total = [], 0
         for arm in config.arms:
             total += arm.percent
             self.bounds.append((total, arm.name))
 
-    def pick(self, reader_id: str):
+    @property
+    def disabled_reason(self) -> str | None:
+        """실험을 끈 이유. None이면 실험 중이다. /v1/model에 그대로 보인다."""
         if self.pinned:
-            # 롤백 중 노출이 arm별 집계에 섞이지 않게 arm을 붙이지 않는다(응답·저장 목록 ab_arm=null).
+            return f"MODEL_URI 버전 고정({self.pinned})"
+        if self.fallback_arms:
+            return f"arm {', '.join(self.fallback_arms)} 모델을 못 읽어 첫 arm 모델로 대체"
+        return None
+
+    def pick(self, reader_id: str):
+        if self.disabled_reason:
+            # 모든 독자가 같은 모델로 점수를 받는 동안 arm별 집계에 섞이지 않게 arm을 붙이지 않는다(응답·저장 목록 ab_arm=null).
             return None, self.models[self.config.arms[0].name]
         b = bucket(self.config.salt, reader_id)
         name = next(name for bound, name in self.bounds if b < bound)
@@ -108,9 +121,10 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
       그 URI 모델 하나를 모든 arm이 같이 쓰고 실험을 끈다(pick()이 arm=None, 경고 로그).
       Deployment env만 바꾸는 롤백을 지키려는 것이다.
     - 첫 arm(control)의 alias는 꼭 있어야 한다. 없으면 시작하지 않는다.
-    - 나머지 arm은 alias가 MLflow에 없거나, 모델 피처 열이 이 서버와 달라 못 읽으면 첫 arm 모델로 점수를 낸다.
+    - 나머지 arm은 alias가 MLflow에 없거나, 모델 피처 열이 이 서버와 달라 못 읽으면 첫 arm 모델로 점수를 내고
+      실험을 끈다(fallback_arms, pick()이 arm=None). 첫 배포처럼 challenger가 아직 없을 때가 이 경우다.
       challenger 하나 때문에 champion 배포까지 막히지 않게 하려는 것이다(피처를 바꿔 champion만 새 열 모델로 옮긴 경우).
-      응답 model_version에 실제 모델이 실리므로 모델별 집계는 틀리지 않는다.
+      응답 ab_arm이 null이라 arm별 집계에서 빠지고, model_version에는 실제 모델이 실린다.
     - MLflow 장애처럼 그 밖의 실패는 숨기지 않고 시작을 멈춘다(쿠버네티스가 다시 띄운다).
     """
     config = config or load_config()
@@ -120,7 +134,7 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
         model.load()
         return Router(config, {arm.name: model for arm in config.arms})
 
-    name, by_alias, models = model_name(base), {}, {}
+    name, by_alias, models, failed = model_name(base), {}, {}, set()
     first = config.arms[0]
     if uri_alias(base) != first.alias:
         logger.warning("MODEL_URI=%s가 models:/%s@%s가 아니다. A/B를 끄고 모든 arm이 이 모델로 점수를 낸다",
@@ -137,9 +151,11 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
                 # serving/model.py Model.load는 피처 열이 다르면 RuntimeError를 낸다. MlflowException은 RuntimeError가 아니다.
                 if arm is first or not (is_missing_alias(exc) or type(exc) is RuntimeError):
                     raise
-                logger.warning("%s@%s를 읽지 못했다(%s). arm %s는 %s 모델로 점수를 낸다",
+                logger.warning("%s@%s를 읽지 못했다(%s). arm %s는 %s 모델로 점수를 내고 A/B를 끈다(ab_arm=null)",
                                name, arm.alias, exc, arm.name, first.name)
                 model = by_alias[first.alias]
+                failed.add(arm.alias)
             by_alias[arm.alias] = model
         models[arm.name] = by_alias[arm.alias]
-    return Router(config, models)
+    fallback = tuple(arm.name for arm in config.arms if arm.alias in failed)
+    return Router(config, models, fallback_arms=fallback)

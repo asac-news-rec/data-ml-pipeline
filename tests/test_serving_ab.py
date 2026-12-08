@@ -101,12 +101,23 @@ class LoadRouter(unittest.TestCase):
     def test_each_arm_reads_its_alias(self):
         router = self.load(factory())
         self.assertEqual(router.versions(), {"control": "pctr@champion", "treatment": "pctr@challenger"})
-        self.assertIsNone(router.pinned)
+        self.assertIsNone(router.disabled_reason)
+        self.assertEqual({router.pick(f"r{i}")[0] for i in range(200)}, {"control", "treatment"})
+
+    def assert_experiment_off(self, router):
+        """대체한 arm이 있으면 실험 전체를 끈다. 모든 독자가 arm=None(실험 미참여)이고 control 모델로 점수를 받는다."""
+        self.assertEqual(router.fallback_arms, ("treatment",))
+        self.assertIsNotNone(router.disabled_reason)
+        self.assertEqual({router.pick(f"r{i}")[0] for i in range(200)}, {None})
+        self.assertIs(router.pick("r1")[1], router.models["control"])
 
     def test_missing_challenger_uses_control_model(self):
-        router = self.load(factory(missing=("challenger",)))
+        """첫 배포(challenger alias 미등록): treatment는 champion 모델을 쓰고 실험을 끈다."""
+        with self.assertLogs("uvicorn.error", "WARNING"):
+            router = self.load(factory(missing=("challenger",)))
         self.assertIs(router.models["treatment"], router.models["control"])
         self.assertEqual(router.versions()["treatment"], "pctr@champion")
+        self.assert_experiment_off(router)
 
     def test_missing_champion_fails(self):
         with self.assertRaises(MissingAlias):
@@ -119,8 +130,10 @@ class LoadRouter(unittest.TestCase):
 
     def test_challenger_with_other_features_uses_control_model(self):
         """피처를 바꿔 champion만 새 열 모델로 옮겼을 때 옛 열 challenger 때문에 서버가 안 뜨면 안 된다."""
-        router = self.load(factory(missing=("challenger",), error=RuntimeError("feature 순서가 다르다")))
+        with self.assertLogs("uvicorn.error", "WARNING"):
+            router = self.load(factory(missing=("challenger",), error=RuntimeError("feature 순서가 다르다")))
         self.assertIs(router.models["treatment"], router.models["control"])
+        self.assert_experiment_off(router)
 
     def test_champion_with_other_features_fails(self):
         with self.assertRaises(RuntimeError):
@@ -149,6 +162,7 @@ class LoadRouter(unittest.TestCase):
                 self.assertEqual(router.versions(), {"control": version, "treatment": version})
                 # 롤백 중에는 실험 미참여(arm=None). 어떤 독자든 고정 모델로 점수를 낸다.
                 self.assertEqual(router.pinned, uri)
+                self.assertIn(uri, router.disabled_reason)
                 self.assertEqual({router.pick(f"r{i}")[0] for i in range(200)}, {None})
                 self.assertIs(router.pick("r1")[1], router.models["control"])
 

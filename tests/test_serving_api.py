@@ -24,6 +24,22 @@ def request(**changes) -> A.RankRequest:
     return A.RankRequest(**{**body, **changes})
 
 
+def first_deploy_router(model):
+    """첫 배포: challenger alias가 MLflow에 없다. serving/ab.py load_router를 그대로 거친다."""
+    from serving import ab
+
+    class NoAlias(Exception):
+        error_code = "INVALID_PARAMETER_VALUE"
+
+    def make_model(uri=None):
+        if uri.endswith("@challenger"):
+            return MagicMock(load=MagicMock(side_effect=NoAlias("alias 없음")))
+        return model
+
+    with patch.dict("os.environ", {"MODEL_URI": "models:/pctr@champion"}), \
+            patch.object(ab.logger, "warning"):
+        return ab.load_router(ab.load_config(), make_model)
+
 class RankApi(unittest.TestCase):
     def setUp(self):
         A.app.state.ready = True
@@ -76,6 +92,15 @@ class RankApi(unittest.TestCase):
         self.model.predict.return_value = np.array([0.1, 0.3, 0.2])
         with patch.object(A, "fetch_online", return_value=online), patch.object(A, "to_matrix"):
             self.assertIsNone(A.rank(request()).ab_arm)
+
+    def test_first_deploy_rank_has_no_arm(self):
+        """첫 배포(challenger 미등록)면 /v1/rank 응답 ab_arm도 null이다."""
+        A.app.state.router = first_deploy_router(self.model)
+        online = pd.DataFrame({"u_emb": [None] * 3, "a_emb": [None] * 3})
+        self.model.predict.return_value = np.array([0.1, 0.3, 0.2])
+        with patch.object(A, "fetch_online", return_value=online), patch.object(A, "to_matrix"):
+            for reader in ("r1", "r2", "r3", "r4"):
+                self.assertIsNone(A.rank(request(reader_id=reader)).ab_arm)
 
     def test_bad_scores_are_fixed_503(self):
         bad = ([0.1, float("nan"), 0.2], [0.1, float("inf"), 0.2], [0.1, 1.2, 0.2], [-0.1, 0.1, 0.2],

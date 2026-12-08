@@ -34,6 +34,22 @@ def scores_by_id(online_ids):
     return np.array([int(a[5:], 16) / 100 for a in online_ids])
 
 
+def first_deploy_router(model):
+    """첫 배포: challenger alias가 MLflow에 없다. serving/ab.py load_router를 그대로 거친다."""
+    from serving import ab
+
+    class NoAlias(Exception):
+        error_code = "INVALID_PARAMETER_VALUE"
+
+    def make_model(uri=None):
+        if uri.endswith("@challenger"):
+            return MagicMock(load=MagicMock(side_effect=NoAlias("alias 없음")))
+        return model
+
+    with patch.dict("os.environ", {"MODEL_URI": "models:/pctr@champion"}), \
+            patch.object(ab.logger, "warning"):
+        return ab.load_router(ab.load_config(), make_model)
+
 class Pool(unittest.TestCase):
     def test_pick_latest_with_filters(self):
         p = pool()
@@ -169,6 +185,16 @@ class Recommend(unittest.TestCase):
         self.assertEqual((first.ab_arm, second.ab_arm), (None, None))
         info = A.model_version()
         self.assertEqual((info["ab_enabled"], info["pinned_model_uri"]), (False, "models:/pctr/5"))
+
+    def test_first_deploy_without_challenger_is_outside_experiment(self):
+        """첫 배포(challenger 미등록)면 treatment도 champion 모델이라 실험을 끈다. 첫 조회·다음 페이지 모두 ab_arm=null."""
+        A.app.state.router = first_deploy_router(self.model)
+        for reader in ("r1", "r2", "r3", "r4"):
+            first = A.recommend(A.RecommendRequest(reader_id=reader, category="정치"))
+            second = A.recommend(A.RecommendRequest(reader_id=reader, category="정치", cursor=first.next_cursor))
+            self.assertEqual((first.ab_arm, second.ab_arm, first.model_version), (None, None, "pctr@3"))
+        info = A.model_version()
+        self.assertEqual((info["ab_enabled"], info["fallback_arms"]), (False, ["treatment"]))
 
     def test_score_does_not_depend_on_candidate_order(self):
         """후보 순서가 바뀌어도 같은 기사는 같은 점수다. position 피처는 모두 SCORE_POSITION이다."""
