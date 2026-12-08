@@ -83,6 +83,12 @@ def model_name(uri: str) -> str:
     return uri.removeprefix("models:/").split("@")[0].split("/")[0]
 
 
+def uri_alias(uri: str) -> str | None:
+    """models:/pctr@champion → champion. models:/pctr/5(버전 고정)·models:/pctr → None"""
+    text = uri.removeprefix("models:/")
+    return text.split("@", 1)[1] if "@" in text else None
+
+
 def is_missing_alias(exc: Exception) -> bool:
     return getattr(exc, "error_code", None) in MISSING_ALIAS
 
@@ -91,6 +97,8 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
     """arm마다 모델을 읽는다.
 
     - MODEL_URI(MLflow)가 없으면(GCS·로컬 파일) 모델 하나를 모든 arm이 같이 쓴다.
+    - MODEL_URI가 첫 arm alias(models:/pctr@champion)가 아니면(models:/pctr/5 같은 버전 고정이나 다른 alias)
+      그 URI 모델 하나를 모든 arm이 같이 쓴다(A/B를 끈다, 경고 로그). Deployment env만 바꾸는 롤백을 지키려는 것이다.
     - 첫 arm(control)의 alias는 꼭 있어야 한다. 없으면 시작하지 않는다.
     - 나머지 arm은 alias가 MLflow에 없거나, 모델 피처 열이 이 서버와 달라 못 읽으면 첫 arm 모델로 점수를 낸다.
       challenger 하나 때문에 champion 배포까지 막히지 않게 하려는 것이다(피처를 바꿔 champion만 새 열 모델로 옮긴 경우).
@@ -106,6 +114,12 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
 
     name, by_alias, models = model_name(base), {}, {}
     first = config.arms[0]
+    if uri_alias(base) != first.alias:
+        logger.warning("MODEL_URI=%s가 models:/%s@%s가 아니다. A/B를 끄고 모든 arm이 이 모델로 점수를 낸다",
+                       base, name, first.alias)
+        model = make_model(base)
+        model.load()
+        return Router(config, {arm.name: model for arm in config.arms})
     for arm in config.arms:
         if arm.alias not in by_alias:
             model = make_model(f"models:/{name}@{arm.alias}")

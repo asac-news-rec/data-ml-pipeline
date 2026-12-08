@@ -48,7 +48,7 @@ MLflow 서버는 클러스터 안에서만 접근된다. 로컬에서는 `MLFLOW
 2. `training/train_lgbm.py`: 학습하고 MLflow에 등록한다. champion과 비교한다.
 3. champion이나 challenger가 바뀌었으면 추론 서버를 롤링 재시작하고 새 Pod가 준비될 때까지 기다린다.
 
-A/B 테스트(`serving/ab.yaml`)용으로 비교에서 진 쪽에 `challenger` alias를 붙인다. 새 모델이 지면 새 모델, 이기면 직전 champion이다. 새 모델이 AUC 하한 미만이거나, 피처 열이 champion과 다르거나, 실제 로그 학습이 아니면 challenger를 그대로 둔다. 비교할 champion이 없던 첫 학습도 그대로 둔다.
+A/B 테스트(`serving/ab.yaml`)용으로 비교에서 진 쪽에 `challenger` alias를 붙인다. 새 모델이 지면 새 모델, 이기면 직전 champion이다. 어느 쪽이든 같은 기준을 건다: 이번 `valid`로 잰 AUC가 `--min-auc` 이상이고 피처 열이 지금 코드와 같아야 한다(새 모델은 실제 로그 학습이어야 한다). 기준을 못 넘거나 비교할 champion이 없으면 `challenger` alias를 지운다. 이번에 검사하지 않은 예전 challenger가 독자에게 나가지 않게 하려는 것이다.
 
 | 종료 코드 | 뜻 | Airflow |
 |---|---|---|

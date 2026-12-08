@@ -71,10 +71,17 @@ uv run --frozen --extra serving python -c "import json; from serving.app import 
 - arm 모델은 `MODEL_URI`(`models:/pctr@champion`)의 등록 이름에 arm의 alias를 붙여 읽는다(`models:/pctr@challenger`).
 - 첫 arm(control) 모델을 못 읽으면 서버는 뜨지 않는다. 다른 arm은 alias가 MLflow에 없거나 피처 열이 달라 못 읽으면 첫 arm 모델로 점수를 낸다(경고 로그). MLflow 장애는 시작을 멈춘다.
 - 응답 `ab_arm`은 독자의 arm, `model_version`은 실제로 점수를 낸 모델이다. 모델별 CTR은 반환 기록의 `model_version`으로 집계한다.
+- 다음 페이지(`cursor`)는 첫 조회 때의 arm·모델을 그대로 쓴다. A/B 배포 전에 저장한 목록(30분 보관)의 다음 페이지는 `ab_arm`이 null(실험 미참여)이다. arm별 집계에서 null은 뺀다.
 - 비율을 환경 변수로 두지 않는다. 부하 시험이든 운영이든 같은 비율로 나뉘게 하려는 것이다(12/5 멘토링). 비율을 바꾸면 이미지를 다시 배포한다.
 - `salt`를 바꾸면 독자가 다시 섞인다. 새 실험을 시작할 때만 `experiment`와 같이 바꾼다.
 - `MODEL_URI` 없이 GCS·로컬 파일 모델로 띄우면 모든 arm이 그 모델 하나를 쓴다.
-- challenger alias는 `training/train_lgbm.py`가 붙인다(매일 비교에서 진 쪽). `train_pctr`는 champion·challenger 중 하나라도 바뀌면 추론 서버를 재시작한다.
+- challenger alias는 `training/train_lgbm.py`가 붙인다(매일 비교에서 진 쪽, 이번 valid AUC가 하한 이상일 때만. 아니면 alias를 지운다). `train_pctr`는 champion·challenger 중 하나라도 바뀌면 추론 서버를 재시작한다.
+
+### 롤백
+
+- 특정 버전으로 되돌리기: Deployment env를 `MODEL_URI=models:/pctr/5`(버전 고정)로 바꾼다. `MODEL_URI`가 `models:/pctr@champion`(첫 arm alias)이 아니면 서버는 그 모델 하나를 모든 arm에 쓰고 A/B를 끈다(시작 때 경고 로그). `/v1/model`의 `model_versions`가 모든 arm에서 같은 값인지 확인한다.
+- 버전 고정 중에는 응답 `ab_arm`이 그대로 나오지만 arm 모델이 모두 같다. 그 기간은 arm별 비교에서 뺀다.
+- A/B로 돌아가기: `MODEL_URI=models:/pctr@champion`으로 되돌린다. 모델 자체를 바꾸려면 env 대신 MLflow에서 `champion` alias를 그 버전으로 옮기고 추론 서버를 재시작한다.
 
 ## 확인
 

@@ -376,9 +376,16 @@
             "description": "점수를 낸 모델 버전. 반환 기록의 model_version에 그대로 저장한다. 다음 페이지도 첫 조회와 같은 값이다."
           },
           "ab_arm": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "A/B arm",
-            "description": "이 독자가 들어간 A/B 테스트 arm(serving/ab.yaml의 name, 예: control, treatment). reader_id로 고정된다. 모델별 집계는 model_version으로 한다. arm 모델이 없으면 다른 arm 모델로 점수를 내므로 arm과 모델이 다를 수 있다."
+            "description": "이 독자가 들어간 A/B 테스트 arm(serving/ab.yaml의 name, 예: control, treatment). reader_id로 고정된다. 다음 페이지는 첫 조회 때의 arm이다. null이면 실험 미참여다(A/B 배포 전에 만든 목록의 다음 페이지). arm별 집계에서 null은 뺀다. 모델별 집계는 model_version으로 한다. arm 모델이 없으면 다른 arm 모델로 점수를 내므로 arm과 모델이 다를 수 있다."
           },
           "items": {
             "items": {

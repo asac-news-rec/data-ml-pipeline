@@ -144,6 +144,21 @@ class Recommend(unittest.TestCase):
         second = self.call(category="정치", cursor=first.next_cursor)
         self.assertEqual((second.ab_arm, second.model_version), ("treatment", "pctr@2"))
 
+    def test_list_saved_before_ab_has_no_arm(self):
+        """A/B 배포 전에 저장한 목록(ab_arm 키 없음)의 다음 페이지는 ab_arm=null(실험 미참여)이다.
+        지금 arm(treatment)을 붙이면 옛 champion 응답이 treatment 노출로 집계된다."""
+        list_id = R.save_ranking(A.app.state.lists, "r1", "정치", None, "pctr@1",
+                                 [(a["article_id"], 0.5) for a in ARTICLES[:30]])
+        key = R.KEY_PREFIX + list_id
+        saved = json.loads(A.app.state.lists.get(key))
+        del saved["ab_arm"]   # 배포 전 서버는 이 키를 쓰지 않았다
+        A.app.state.lists.set(key, json.dumps(saved), R.LIST_TTL_S)
+        A.app.state.router = Router(Config("e", "s", (Arm("treatment", "challenger", 100),)),
+                                    {"treatment": self.model})
+        second = self.call(category="정치", cursor=R.encode_cursor(list_id, 20))
+        self.assertEqual((second.ab_arm, second.model_version), (None, "pctr@1"))
+        self.assertEqual([i.position for i in second.items], list(range(21, 31)))
+
     def test_score_does_not_depend_on_candidate_order(self):
         """후보 순서가 바뀌어도 같은 기사는 같은 점수다. position 피처는 모두 SCORE_POSITION이다."""
         sent = []

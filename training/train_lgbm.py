@@ -158,27 +158,31 @@ def log_mlflow(model, params: dict, metrics: dict, x_valid, y_valid, max_age_day
     version = str(info.registered_model_version)
     if promote:
         client.set_registered_model_alias(name, "champion", version)
-    challenger = challenger_version(promote, champion, version, metrics, min_auc, real_data, schema_changed)
+    challenger = challenger_version(promote, champion, old, version, metrics, min_auc, real_data)
     if challenger:
         client.set_registered_model_alias(name, "challenger", challenger)
+    else:
+        # 이번 valid로 검사하지 않은 예전 challenger가 남아 독자에게 나가지 않게 지운다. alias가 없으면 아무 일도 없다.
+        client.delete_registered_model_alias(name, "challenger")
     print(f"MLflow 등록: {name} version={version}, champion 교체={promote} ({reason}), "
-          f"challenger={challenger or '그대로'}")
+          f"challenger={challenger or '없음(alias 삭제)'}")
     return promote
 
 
-def challenger_version(promote: bool, champion, version: str, metrics: dict, min_auc: float,
-                       real_data: bool, schema_changed: bool) -> str | None:
-    """champion 비교에서 진 쪽 버전. None이면 challenger alias를 그대로 둔다.
+def challenger_version(promote: bool, champion, old: dict | None, version: str, metrics: dict,
+                       min_auc: float, real_data: bool) -> str | None:
+    """champion 비교에서 진 쪽 버전. None이면 challenger alias를 지운다.
 
-    - 새 모델이 이겼으면 직전 champion(이미 서빙하던 모델이라 지금 이미지가 읽을 수 있다)
-    - 새 모델이 졌으면 새 모델. 단 AUC 하한 미만, 피처 열이 다름, 실제 로그 학습이 아님이면 내보내지 않는다
-    - 비교할 champion이 없었으면 진 쪽이 없다
+    진 쪽이 어느 모델이든 같은 기준을 건다: 이번 valid AUC가 min_auc 이상이고, 피처 열이 지금 코드와 같다.
+    - 새 모델이 이겼으면 직전 champion. old(이번 valid로 잰 champion 지표)가 있어야 한다(없으면 피처 열이 다르다)
+    - 새 모델이 졌으면 새 모델. 실제 로그 학습이어야 한다
+    - 비교할 champion이 없었거나 피처 열이 달랐으면(old is None) 진 쪽이 없다
     """
-    if champion is None:
+    if champion is None or old is None:
         return None
     if promote:
-        return str(champion.version)
-    if real_data and not schema_changed and metrics["valid_auc"] >= min_auc:
+        return str(champion.version) if old["valid_auc"] >= min_auc else None   # NaN도 막는다
+    if real_data and metrics["valid_auc"] >= min_auc:
         return version
     return None
 

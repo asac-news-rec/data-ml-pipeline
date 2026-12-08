@@ -77,8 +77,10 @@ class RecommendItem(BaseModel):
 class RecommendResponse(BaseModel):
     model_version: str = Field(title="모델 버전", description=(
         "점수를 낸 모델 버전. 반환 기록의 model_version에 그대로 저장한다. 다음 페이지도 첫 조회와 같은 값이다."))
-    ab_arm: str = Field(title="A/B arm", description=(
+    ab_arm: str | None = Field(title="A/B arm", description=(
         "이 독자가 들어간 A/B 테스트 arm(serving/ab.yaml의 name, 예: control, treatment). reader_id로 고정된다. "
+        "다음 페이지는 첫 조회 때의 arm이다. null이면 실험 미참여다(A/B 배포 전에 만든 목록의 다음 페이지). "
+        "arm별 집계에서 null은 뺀다. "
         "모델별 집계는 model_version으로 한다. arm 모델이 없으면 다른 arm 모델로 점수를 내므로 arm과 모델이 다를 수 있다."))
     items: list[RecommendItem] = Field(title="추천 기사 목록", description=(
         "추천 순서대로 정렬한 기사. 최대 size개. 조건에 맞는 기사가 없으면 빈 배열. 이 순서대로 화면에 보여 준다."))
@@ -134,7 +136,9 @@ class Unavailable(BaseModel):
 class RankResponse(BaseModel):
     request_id: str = Field(description="요청의 request_id 그대로")
     model_version: str = Field(description="점수를 낸 모델 버전. 반환 기록의 model_version에 그대로 넣는다.")
-    ab_arm: str = Field(description="이 독자가 들어간 A/B 테스트 arm(serving/ab.yaml의 name). reader_id로 고정된다.")
+    ab_arm: str = Field(description=(
+        "이 독자가 들어간 A/B 테스트 arm(serving/ab.yaml의 name). reader_id로 고정된다. 이 API는 페이지가 없어 null이 아니다. "
+        "모델별 집계는 model_version으로 한다(arm 모델이 없으면 다른 arm 모델로 점수를 낸다)."))
     features_as_of: str = Field(description=(
         "피처 기준 시각. 지금은 임시로 request_time을 그대로 돌려준다. 실제 피처 시각이 될 때까지 DB에 저장하지 않는다(NULL)."))
     ranked: list[RankedItem] = Field(description="점수를 낸 기사. 이 배열 순서대로 화면에 보여 준다.")
@@ -279,7 +283,6 @@ def recommend(request: RecommendRequest = Body(openapi_examples=examples.RECOMME
         raise HTTPException(503, detail="not ready")
     filters = (request.reader_id, request.category, request.subcategory)
     lists = app.state.lists
-    arm, model = app.state.router.pick(request.reader_id)
 
     if request.cursor is not None:
         try:
@@ -292,10 +295,12 @@ def recommend(request: RecommendRequest = Body(openapi_examples=examples.RECOMME
             logger.exception("추천 목록 읽기 실패 request_id=%s", request.request_id)
             raise HTTPException(503, detail="inference failed") from exc
         # 다음 페이지는 첫 조회 때의 모델·arm을 그대로 쓴다(그사이 재배포로 비율이 바뀌어도 한 목록은 한 모델).
-        return RecommendResponse(model_version=saved["model_version"], ab_arm=saved.get("ab_arm") or arm,
+        # A/B 배포 전에 저장한 목록에는 ab_arm이 없다. 그 목록은 지금 arm으로 고른 모델이 아니므로 null(실험 미참여)이다.
+        return RecommendResponse(model_version=saved["model_version"], ab_arm=saved.get("ab_arm"),
                                  next_cursor=next_cursor, items=[
             RecommendItem(article_id=a, score=s, position=p) for p, a, s in items])
 
+    arm, model = app.state.router.pick(request.reader_id)
     try:
         app.state.pool.refresh(logger)
         candidates = app.state.pool.pick(request.category, request.subcategory)

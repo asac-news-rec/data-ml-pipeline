@@ -1,4 +1,4 @@
-"""A/B 테스트: ab.yaml 검사, reader_id 해시 버킷, arm별 모델 읽기(challenger가 없을 때)."""
+"""A/B 테스트: ab.yaml 검사, reader_id 해시 버킷, arm별 모델 읽기(challenger가 없을 때, MODEL_URI 버전 고정)."""
 import tempfile
 import unittest
 from pathlib import Path
@@ -136,6 +136,16 @@ class LoadRouter(unittest.TestCase):
         router = self.load(factory(), model_uri="")
         self.assertEqual(FakeModel.loads, [None])   # Model()이 MODEL_PATH를 읽는다
         self.assertIs(router.models["treatment"], router.models["control"])
+
+    def test_pinned_model_uri_is_loaded_for_every_arm(self):
+        """롤백(MODEL_URI=models:/pctr/5)이나 다른 alias면 그 URI 하나만 읽고 A/B를 끈다(경고 로그)."""
+        for uri in ("models:/pctr/5", "models:/pctr@staging"):
+            with self.subTest(uri=uri), self.assertLogs("uvicorn.error", "WARNING"):
+                router = self.load(factory(), model_uri=uri)
+                self.assertEqual(FakeModel.loads, [uri])
+                self.assertIs(router.models["treatment"], router.models["control"])
+                version = uri.removeprefix("models:/")
+                self.assertEqual(router.versions(), {"control": version, "treatment": version})
 
     def test_model_name_comes_from_model_uri(self):
         self.assertEqual(ab.model_name("models:/pctr@champion"), "pctr")

@@ -133,6 +133,7 @@ class LogMlflow(unittest.TestCase):
         promoted, client, mlflow = self.run_log(champion=self.champion(), champion_auc=0.80, new_auc=0.75)
         self.assertFalse(promoted)
         client.set_registered_model_alias.assert_called_once_with("pctr", "challenger", "5")
+        client.delete_registered_model_alias.assert_not_called()
         mlflow.lightgbm.log_model.assert_called_once()   # 등록은 한다
 
     def test_old_champion_becomes_challenger_when_replaced(self):
@@ -142,21 +143,32 @@ class LogMlflow(unittest.TestCase):
                          [mock.call("pctr", "champion", "5"), mock.call("pctr", "challenger", "3")])
 
     def test_model_below_min_auc_is_not_challenger(self):
+        """하한 미달 새 모델은 challenger가 되지 않고, 예전 challenger alias도 지운다."""
         promoted, client, _ = self.run_log(champion=self.champion(), champion_auc=0.80, new_auc=0.50)
         self.assertFalse(promoted)
         client.set_registered_model_alias.assert_not_called()
+        client.delete_registered_model_alias.assert_called_once_with("pctr", "challenger")
+
+    def test_replaced_champion_below_min_auc_is_not_challenger(self):
+        """밀려난 champion도 같은 기준이다. 이번 valid AUC가 하한 미만이면 challenger가 되지 않는다."""
+        promoted, client, _ = self.run_log(champion=self.champion(), champion_auc=0.50, new_auc=0.75)
+        self.assertTrue(promoted)
+        client.set_registered_model_alias.assert_called_once_with("pctr", "champion", "5")
+        client.delete_registered_model_alias.assert_called_once_with("pctr", "challenger")
 
     def test_simulated_only_model_is_not_challenger(self):
         promoted, client, _ = self.run_log(champion=self.champion(), champion_auc=0.80, new_auc=0.75,
                                            real_data=False)
         self.assertFalse(promoted)
         client.set_registered_model_alias.assert_not_called()
+        client.delete_registered_model_alias.assert_called_once_with("pctr", "challenger")
 
     def test_changed_features_register_without_promotion(self):
         promoted, client, mlflow = self.run_log(champion=self.champion(), champion_auc=0.5,
                                                 champion_features=["old_feature"])
         self.assertFalse(promoted)   # 지금 서빙 이미지가 새 열을 못 읽을 수 있어 자동으로 옮기지 않는다
         client.set_registered_model_alias.assert_not_called()
+        client.delete_registered_model_alias.assert_called_once_with("pctr", "challenger")
         mlflow.lightgbm.log_model.assert_called_once()   # 등록은 한다
 
     def test_without_simulated_column_only_registers(self):
