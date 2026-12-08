@@ -21,6 +21,36 @@ uv run --frozen --extra train python training/train_lgbm.py \
 - `fit`·`calib`·`valid` 중 하나라도 클릭이 20건(`--min-clicks`)보다 적으면 학습하지 않고 종료 코드 99로 끝난다.
 - cold `u_emb`는 NaN으로 두고 LightGBM의 결측 처리에 맡긴다.
 
+## 하이퍼파라미터 탐색 (Optuna, `training/hpo.py`)
+
+기본 파라미터로 한 번 학습한 뒤, Optuna TPE(베이즈 최적화)로 LightGBM 파라미터를 찾고 그 파라미터로 다시 학습한다. 등록·champion 비교는 다시 학습한 모델로 한다.
+
+- 탐색은 train 안에서만 한다. 학습은 `fit`, 점수는 `calib` AUC(train의 최근 10%)다. `valid`는 탐색에 넘기지 않는다. `valid`에 맞춰 고르면 champion 비교 AUC가 실제보다 좋게 나온다.
+- 탐색 공간: `num_leaves` 15~255, `learning_rate` 0.01~0.2, `min_data_in_leaf`(= min_child_samples) 10~200, `feature_fraction` 0.1~0.8, `bagging_fraction` 0.5~1.0, `lambda_l1`·`lambda_l2` 1e-8~10. 0번 trial은 기본 파라미터다.
+- `--hpo-trials`(환경 변수 `HPO_TRIALS`, 기본 20)와 `--hpo-timeout`(`HPO_TIMEOUT_S`, 기본 600초) 중 먼저 닿는 쪽에서 멈춘다. `0`이면 끈다. Airflow Variable은 `train_hpo_trials`·`train_hpo_timeout_s`다.
+- optuna가 없는 학습 이미지(교체 전)에서는 HPO만 건너뛰고 기본 파라미터로 학습한다. 로그에 "HPO 건너뜀"이 남는다.
+- 가망 없는 trial은 10 round마다 calib AUC를 보고 MedianPruner가 끊는다.
+- 메모리: 행렬을 새로 만들지 않는다(이미 만든 fit·calib을 쓴다). leaf histogram 캐시는 `histogram_pool_size=256`MB로 묶는다. 묶지 않으면 `num_leaves` 255 trial에서 약 400MB가 더 든다.
+- MLflow: 찾은 파라미터는 param으로, `default_valid_auc`(기본 파라미터 모델), `hpo_best_calib_auc`, `hpo_default_calib_auc`, `hpo_trials`·`hpo_complete`·`hpo_pruned`·`hpo_seconds`는 metric으로 남긴다.
+
+```bash
+HPO_TRIALS=20 HPO_TIMEOUT_S=600 uv run --frozen --extra train python training/train_lgbm.py \
+  --training-set features/feast/data/training_set.parquet
+uv run --frozen --extra train python training/train_lgbm.py --hpo-trials 0   # 끄기
+```
+
+12/8 로컬 비교(운영 BigQuery 읽기 + Feast로 `build_training_set.py`와 같은 방식으로 만든 training set, `OMP_NUM_THREADS=2`, 20 trials):
+
+| training set | 행(fit 클릭) | valid AUC 기본 → HPO | trials(완료/pruned) | 학습 시간 기본 → HPO | 최대 메모리 기본 → HPO |
+|---|---|---|---|---|---|
+| 12/7 02:30 운영 실행과 같은 조건 | 64,523 (2,101) | 0.7621 → **0.7676** | 20 (9/11) | 14초 → 195초 | 2.32GB → 2.37GB |
+| 12/5 실행 시각, 같은 조건 | 49,423 (1,592) | 0.7584 → **0.7721** | 20 (12/8) | 11초 → 215초 | 1.78GB → 1.87GB |
+| 12/7, `DATA_VALID_FROM` 없이 14일 전체 | 192,485 (6,655) | 0.7350 → **0.7429** | 15 (7/8), 600초에서 멈춤 | 55초 → 766초 | 4.89GB → 4.71GB |
+
+- 기본 행의 valid AUC 0.7621은 12/7 운영 로그(pctr v7)와 같다. 시간·메모리는 `/usr/bin/time`의 wall·max RSS다.
+- 메모리는 HPO보다 training set 크기에 달려 있다. 192,485행은 HPO 없이도 4.89GB라 limit 5Gi에 가깝다(#75).
+- Optuna는 trial 사이에서만 제한 시간을 본다. 그래서 마지막 trial만큼 600초를 넘을 수 있다(위 621초).
+
 ## MLflow (선택)
 
 `MLFLOW_TRACKING_URI`가 있으면 실험 기록과 모델 등록을 한다. `MODEL_NAME` 기본값은 `pctr`이고, 등록 뒤 같은 `valid`로 잰 AUC가 이전 champion보다 높을 때만 `champion` alias를 옮긴다. champion이 7일(`--champion-max-age-days`, 임시값)보다 오래되면 AUC 하락이 0.02(`--max-auc-drop`) 안일 때만 옮긴다. 새 모델 AUC가 0.55(`--min-auc`)보다 낮으면 첫 모델이어도 옮기지 않는다(상류 피처가 깨진 모델 차단).

@@ -12,6 +12,7 @@ MLflow pctr@champion 버전과 추론 서버 Deployment의 annotation(news-rec/c
 Airflow Variables:
   train_work_image, gcp_project_id, feast_registry_path, feast_bq_temp_dataset, mlflow_tracking_uri (필수)
   train_include_simulator(기본 false. 가상 독자 로그로도 학습할 때만 true),
+  train_hpo_trials(기본 20. 0이면 HPO를 끈다), train_hpo_timeout_s(기본 600. HPO 전체 제한 시간, 초),
   data_valid_from(선택. 이 시각 이후 로그만 학습·피처에 쓴다. build_feast_sources와 같은 값.
     바꿀 때는 02:00 KST build_feast_sources 실행 전에 바꿔야 원천 표가 먼저 새 값으로 다시 만들어진다), train_days(기본 14), clean_bq_dataset(기본 clean), valkey_host, inference_namespace(기본 inference),
   inference_deployment(기본 inference-server)
@@ -157,6 +158,9 @@ with DAG(
             "TRAIN_DAYS": "{{ var.value.get('train_days', '14') }}",
             "TRAINING_SET": "/tmp/training_set.parquet",
             "OMP_NUM_THREADS": "2",   # CPU limit 2와 맞춘다. 없으면 LightGBM이 노드 전체 코어 수만큼 스레드를 띄운다
+            # Optuna HPO(training/hpo.py). 0이면 끈다. 탐색은 sampling된 fit 행만 써서 메모리는 거의 늘지 않는다
+            "HPO_TRIALS": "{{ var.value.get('train_hpo_trials', '20') }}",
+            "HPO_TIMEOUT_S": "{{ var.value.get('train_hpo_timeout_s', '600') }}",
             "TRAIN_INCLUDE_SIMULATOR": "{{ var.value.get('train_include_simulator', 'false') }}",
             "DATA_VALID_FROM": "{{ var.value.get('data_valid_from', '') }}",
             "CLEAN_BQ_DATASET": "{{ var.value.get('clean_bq_dataset', 'clean') }}",

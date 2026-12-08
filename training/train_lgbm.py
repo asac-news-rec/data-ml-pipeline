@@ -9,12 +9,15 @@
 MLflow는 선택이다. MLFLOW_TRACKING_URI가 있으면 기록·등록하고, 이전 champion보다 낫거나
 champion이 오래됐는데 AUC 하락이 허용 폭 안일 때만 champion alias를 옮긴다.
 새 모델 AUC가 --min-auc보다 낮으면 어떤 경우에도 옮기지 않는다.
+HPO: --hpo-trials(HPO_TRIALS, 기본 20)가 0보다 크면 training/hpo.py가 fit·calib만으로 Optuna TPE 탐색을 하고,
+찾은 파라미터로 다시 학습한다. 기본 파라미터 모델의 valid 지표는 default_*로 같이 기록한다.
 training set에 simulated 열이 없으면(build_training_set.py가 만든 것이 아니면, 예: 로컬 가짜 로그)
 등록만 하고 champion은 옮기지 않는다.
 종료 코드: 0 = 끝(champion을 바꿨거나 MLflow 없음), 98 = champion 유지, 99 = 클릭 부족.
 98·99는 Airflow가 skipped로 보고 추론 서버 재시작을 건너뛴다.
 """
 import argparse
+import importlib.util
 import os
 import sys
 import time
@@ -181,6 +184,10 @@ def main() -> None:
                         help="새 모델 valid AUC가 이보다 낮으면 어떤 경우에도 champion으로 올리지 않는다")
     parser.add_argument("--max-auc-drop", type=float, default=0.02,
                         help="champion이 오래됐을 때 허용하는 champion 대비 AUC 하락 폭")
+    parser.add_argument("--hpo-trials", type=int, default=int(os.environ.get("HPO_TRIALS", "20")),
+                        help="Optuna trial 수(training/hpo.py). 0이면 HPO를 끄고 기본 파라미터로만 학습한다")
+    parser.add_argument("--hpo-timeout", type=float, default=float(os.environ.get("HPO_TIMEOUT_S", "600")),
+                        help="HPO 전체 제한 시간(초). trial 수와 먼저 닿는 쪽에서 멈춘다")
     args = parser.parse_args()
 
     df = pd.read_parquet(args.training_set)
@@ -223,27 +230,46 @@ def main() -> None:
         "verbose": -1,
     }
     names = feature_names()
-    dtrain = lgb.Dataset(x_fit, label=y_fit, feature_name=names)
-    dcalib = lgb.Dataset(x_calib, label=y_calib, feature_name=names, reference=dtrain)
-    model = lgb.train(
-        params,
-        dtrain,
-        num_boost_round=args.rounds,
-        valid_sets=[dcalib],
-        callbacks=[lgb.early_stopping(args.early_stopping, verbose=False),
-                   lgb.log_evaluation(50)],
-    )
 
-    final, a, b = calibrate(model, x_calib, y_calib)
+    def fit_and_calibrate(params: dict):
+        dtrain = lgb.Dataset(x_fit, label=y_fit, feature_name=names)
+        dcalib = lgb.Dataset(x_calib, label=y_calib, feature_name=names, reference=dtrain)
+        model = lgb.train(
+            params,
+            dtrain,
+            num_boost_round=args.rounds,
+            valid_sets=[dcalib],
+            callbacks=[lgb.early_stopping(args.early_stopping, verbose=False),
+                       lgb.log_evaluation(50)],
+        )
+        return (model, *calibrate(model, x_calib, y_calib))
+
+    model, final, a, b = fit_and_calibrate(params)
     metrics = evaluate(final, x_valid, y_valid)
+    if args.hpo_trials > 0 and importlib.util.find_spec("optuna") is None:
+        # optuna가 없는 옛 학습 이미지에서 DAG만 먼저 바뀌어도 학습은 기본 파라미터로 계속한다.
+        print("HPO 건너뜀: optuna가 설치되지 않았다(학습 이미지 교체 필요)")
+    elif args.hpo_trials > 0:
+        # 탐색은 fit·calib(train 안)만 쓴다. valid는 아래 비교 기록에만 쓴다(training/hpo.py).
+        import hpo
+        tuned, summary = hpo.tune(params, x_fit, y_fit, x_calib, y_calib, rounds=args.rounds,
+                                  early_stopping=args.early_stopping, trials=args.hpo_trials,
+                                  timeout_s=args.hpo_timeout, seed=args.seed, feature_name=names)
+        print("HPO: " + ", ".join(f"{k} {v}" for k, v in summary.items()))
+        summary |= {f"default_{k}": v for k, v in metrics.items()}
+        params = tuned
+        model, final, a, b = fit_and_calibrate(params)
+        metrics = evaluate(final, x_valid, y_valid)
+        print(f"valid AUC 기본 {summary['default_valid_auc']:.4f} → HPO {metrics['valid_auc']:.4f}")
+        metrics |= summary
     print(f"best_iteration {model.best_iteration}, calibration a={a:.4f} b={b:.4f}, "
-          + ", ".join(f"{k} {v:.4f}" for k, v in metrics.items()))
+          + ", ".join(f"{k} {v:.4f}" for k, v in metrics.items() if k.startswith("valid_")))
 
     args.model_out.parent.mkdir(parents=True, exist_ok=True)
     final.save_model(str(args.model_out))
     print(f"저장: {args.model_out}")
     params |= {"calib_a": a, "calib_b": b, "best_iteration": model.best_iteration,
-               "negative_ratio": 1, "fit_rows": len(chosen), "calib_rows": counts["calib"][0],
+               "negative_ratio": 1, "hpo_trials_max": args.hpo_trials, "fit_rows": len(chosen), "calib_rows": counts["calib"][0],
                "valid_rows": counts["valid"][0],
                "simulated_rows": int(df["simulated"].sum()) if "simulated" in df else -1}
     if not log_mlflow(final, params, metrics, x_valid, y_valid, args.champion_max_age_days,

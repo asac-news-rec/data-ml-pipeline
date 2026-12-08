@@ -1,0 +1,139 @@
+"""HPO: Optuna 탐색이 train 안(fit·calib)만 쓰고, 끌 수 있고, 기본 파라미터를 0번 trial로 돌리는지."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+try:
+    import lightgbm  # noqa: F401
+    import numpy as np
+    import optuna  # noqa: F401
+    import pandas as pd
+    import sklearn  # noqa: F401
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "training"))
+    import hpo
+    import train_lgbm as T
+except ImportError as exc:
+    raise unittest.SkipTest(f"train 묶음이 없다: {exc}")
+
+BASE = {"objective": "binary", "metric": "auc", "learning_rate": 0.05, "num_leaves": 31,
+        "feature_fraction": 0.3, "bagging_fraction": 0.8, "bagging_freq": 1, "min_data_in_leaf": 20,
+        "lambda_l2": 1.0, "seed": 42, "num_threads": 1, "verbose": -1}
+
+
+def toy(n: int, seed: int):
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=(n, 5))
+    y = (rng.random(n) < 1 / (1 + np.exp(-2 * x[:, 0]))).astype(int)
+    return x, y
+
+
+class Tune(unittest.TestCase):
+    def test_small_search_returns_full_params(self):
+        x, y = toy(1500, 0)
+        params, summary = hpo.tune(BASE, x[:1000], y[:1000], x[1000:], y[1000:], rounds=30,
+                                   early_stopping=5, trials=3, timeout_s=60, seed=1)
+        self.assertEqual(summary["hpo_trials"], 3)
+        self.assertEqual(set(params), set(BASE) | {"lambda_l1", "histogram_pool_size"})
+        self.assertEqual(params["histogram_pool_size"], hpo.HISTOGRAM_POOL_MB)   # 학습 Pod 메모리 상한
+        self.assertEqual(params["objective"], "binary")          # 탐색하지 않는 값은 그대로다
+        self.assertEqual(params["seed"], 42)
+        self.assertGreaterEqual(summary["hpo_best_calib_auc"], summary["hpo_default_calib_auc"])
+
+    def test_first_trial_is_default_params(self):
+        x, y = toy(1500, 1)
+        seen = []
+        real = hpo.suggest
+
+        def spy(trial):
+            seen.append(real(trial))
+            return seen[-1]
+
+        with mock.patch.object(hpo, "suggest", spy):
+            hpo.tune(BASE, x[:1000], y[:1000], x[1000:], y[1000:], rounds=20, early_stopping=5,
+                     trials=2, timeout_s=60, seed=1)
+        for key in ["learning_rate", "num_leaves", "feature_fraction", "min_data_in_leaf", "lambda_l2"]:
+            self.assertEqual(seen[0][key], BASE[key])
+        self.assertEqual(seen[0]["lambda_l1"], 1e-8)   # LightGBM 기본값 0 대신 log 하한
+
+    def test_timeout_stops_early(self):
+        x, y = toy(1500, 2)
+        _, summary = hpo.tune(BASE, x[:1000], y[:1000], x[1000:], y[1000:], rounds=20,
+                              early_stopping=5, trials=1000, timeout_s=0.5, seed=1)
+        self.assertLess(summary["hpo_trials"], 1000)
+
+
+def fake_training_set(path: Path) -> None:
+    """serving/matrix.py 열을 가진 작은 training set. 임베딩은 비워 둔다(NaN)."""
+    from serving.matrix import HEAD
+    rng = np.random.default_rng(0)
+    n = 1200
+    df = pd.DataFrame({c: rng.normal(size=n) for c in HEAD})
+    df["u_emb"], df["a_emb"] = [None] * n, [None] * n
+    df["label"] = (rng.random(n) < 1 / (1 + np.exp(-2 * df["hour"] + 1))).astype(int)
+    df["event_timestamp"] = pd.date_range("2026-12-01", periods=n, freq="min", tz="UTC")
+    df["split"] = ["train"] * 900 + ["valid"] * 300
+    df.to_parquet(path)
+
+
+class TrainWithHpo(unittest.TestCase):
+    def run_main(self, *extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "ts.parquet"
+            fake_training_set(data)
+            argv = ["train_lgbm.py", "--training-set", str(data), "--model-out", str(Path(tmp) / "m.txt"),
+                    "--rounds", "20", "--early-stopping", "5", "--min-clicks", "5", *extra]
+            calls = []
+            real = hpo.tune
+
+            def spy(base, x_fit, y_fit, x_eval, y_eval, **kw):
+                calls.append({"fit": len(x_fit), "eval": len(x_eval), "trials": kw["trials"]})
+                return real(base, x_fit, y_fit, x_eval, y_eval, **kw)
+
+            logged = {}
+
+            def fake_log(model, params, metrics, *a, **kw):
+                logged.update(params=params, metrics=metrics)
+                return True
+
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(hpo, "tune", spy), \
+                    mock.patch.object(T, "log_mlflow", fake_log), \
+                    mock.patch.dict("os.environ", {"OMP_NUM_THREADS": "1"}):
+                T.main()
+        return calls, logged
+
+    def test_search_uses_calib_not_valid(self):
+        calls, logged = self.run_main("--hpo-trials", "2")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["trials"], 2)
+        self.assertEqual(calls[0]["eval"], 90)      # calib = train 900행의 최근 10%. valid 300행이 아니다
+        self.assertLess(calls[0]["fit"], 810)       # fit은 negative sampling 뒤
+        metrics = logged["metrics"]
+        for key in ["valid_auc", "default_valid_auc", "hpo_best_calib_auc", "hpo_trials"]:
+            self.assertIn(key, metrics)
+        self.assertEqual(logged["params"]["hpo_trials_max"], 2)
+
+    def test_zero_trials_turns_hpo_off(self):
+        calls, logged = self.run_main("--hpo-trials", "0")
+        self.assertEqual(calls, [])
+        self.assertNotIn("default_valid_auc", logged["metrics"])
+        self.assertEqual(logged["params"]["learning_rate"], 0.05)
+
+    def test_env_turns_hpo_off(self):
+        with mock.patch.dict("os.environ", {"HPO_TRIALS": "0"}):
+            calls, _ = self.run_main()
+        self.assertEqual(calls, [])
+
+    def test_missing_optuna_skips_hpo(self):
+        # optuna가 없는 옛 학습 이미지: HPO만 건너뛰고 기본 파라미터로 학습한다
+        real_find = T.importlib.util.find_spec
+        with mock.patch.object(T.importlib.util, "find_spec",
+                               lambda name, *a: None if name == "optuna" else real_find(name, *a)):
+            calls, logged = self.run_main("--hpo-trials", "2")
+        self.assertEqual(calls, [])
+        self.assertNotIn("default_valid_auc", logged["metrics"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -33,6 +33,7 @@ train = [
   "lightgbm",
   "scikit-learn",
   "mlflow",
+  "optuna",
   "pandas",
   "pyarrow",
   "numpy",

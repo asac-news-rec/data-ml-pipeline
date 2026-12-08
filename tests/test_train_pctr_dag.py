@@ -88,6 +88,14 @@ class Dag(unittest.TestCase):
         self.assertEqual(train.startup_timeout_seconds, 600)
         self.assertEqual(train.execution_timeout.total_seconds(), 3600)
 
+    def test_hpo_settings_come_from_variables(self):
+        """HPO trial 수·제한 시간은 Variable로 바꾸고, train_hpo_trials=0이면 끈다(training/hpo.py)."""
+        env = T.dag.get_task("train_pctr").env_vars
+        if not isinstance(env, dict):   # provider 버전에 따라 V1EnvVar 목록으로 바뀐다
+            env = {e.name: e.value for e in env}
+        self.assertEqual(env["HPO_TRIALS"], "{{ var.value.get('train_hpo_trials', '20') }}")
+        self.assertEqual(env["HPO_TIMEOUT_S"], "{{ var.value.get('train_hpo_timeout_s', '600') }}")
+
     def test_failed_training_fails_the_run(self):
         """restart(all_done)만 leaf면 학습이 실패해도 run이 success다. train_result leaf가 실패를 남긴다."""
         result = T.dag.get_task("train_result")
