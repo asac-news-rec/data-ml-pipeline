@@ -58,11 +58,15 @@ def bucket(salt: str, reader_id: str) -> int:
 
 
 class Router:
-    """arm 이름 → 모델. pick(reader_id)가 (arm 이름, 모델)을 돌려준다."""
+    """arm 이름 → 모델. pick(reader_id)가 (arm 이름, 모델)을 돌려준다.
 
-    def __init__(self, config: Config, models: dict):
+    pinned(MODEL_URI 버전 고정 롤백)면 실험을 끈 상태다. pick()은 arm=None(실험 미참여)과 고정 모델을 돌려준다.
+    """
+
+    def __init__(self, config: Config, models: dict, pinned: str | None = None):
         self.config = config
         self.models = models
+        self.pinned = pinned
         # 누적 상한: percent [50, 50]이면 bucket 0~49 → 첫 arm, 50~99 → 둘째 arm
         self.bounds, total = [], 0
         for arm in config.arms:
@@ -70,6 +74,9 @@ class Router:
             self.bounds.append((total, arm.name))
 
     def pick(self, reader_id: str):
+        if self.pinned:
+            # 롤백 중 노출이 arm별 집계에 섞이지 않게 arm을 붙이지 않는다(응답·저장 목록 ab_arm=null).
+            return None, self.models[self.config.arms[0].name]
         b = bucket(self.config.salt, reader_id)
         name = next(name for bound, name in self.bounds if b < bound)
         return name, self.models[name]
@@ -98,7 +105,8 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
 
     - MODEL_URI(MLflow)가 없으면(GCS·로컬 파일) 모델 하나를 모든 arm이 같이 쓴다.
     - MODEL_URI가 첫 arm alias(models:/pctr@champion)가 아니면(models:/pctr/5 같은 버전 고정이나 다른 alias)
-      그 URI 모델 하나를 모든 arm이 같이 쓴다(A/B를 끈다, 경고 로그). Deployment env만 바꾸는 롤백을 지키려는 것이다.
+      그 URI 모델 하나를 모든 arm이 같이 쓰고 실험을 끈다(pick()이 arm=None, 경고 로그).
+      Deployment env만 바꾸는 롤백을 지키려는 것이다.
     - 첫 arm(control)의 alias는 꼭 있어야 한다. 없으면 시작하지 않는다.
     - 나머지 arm은 alias가 MLflow에 없거나, 모델 피처 열이 이 서버와 달라 못 읽으면 첫 arm 모델로 점수를 낸다.
       challenger 하나 때문에 champion 배포까지 막히지 않게 하려는 것이다(피처를 바꿔 champion만 새 열 모델로 옮긴 경우).
@@ -119,7 +127,7 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
                        base, name, first.alias)
         model = make_model(base)
         model.load()
-        return Router(config, {arm.name: model for arm in config.arms})
+        return Router(config, {arm.name: model for arm in config.arms}, pinned=base)
     for arm in config.arms:
         if arm.alias not in by_alias:
             model = make_model(f"models:/{name}@{arm.alias}")

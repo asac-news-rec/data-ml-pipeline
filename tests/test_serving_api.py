@@ -69,6 +69,14 @@ class RankApi(unittest.TestCase):
         self.assertEqual({i.article_id: i.reason for i in out.defaulted}[IDS[2]], "ARTICLE_FEATURES_NOT_FOUND")
         self.assertEqual([i.reason for i in out.unscored], ["UNKNOWN_ARTICLE"])
 
+    def test_pinned_rollback_rank_has_no_arm(self):
+        A.app.state.router = Router(Config("e", "s", (Arm("control", "champion", 100),)),
+                                    {"control": self.model}, pinned="models:/pctr/5")
+        online = pd.DataFrame({"u_emb": [None] * 3, "a_emb": [None] * 3})
+        self.model.predict.return_value = np.array([0.1, 0.3, 0.2])
+        with patch.object(A, "fetch_online", return_value=online), patch.object(A, "to_matrix"):
+            self.assertIsNone(A.rank(request()).ab_arm)
+
     def test_bad_scores_are_fixed_503(self):
         bad = ([0.1, float("nan"), 0.2], [0.1, float("inf"), 0.2], [0.1, 1.2, 0.2], [-0.1, 0.1, 0.2],
                [0.1, 0.2], [0.1, 0.2, 0.3, 0.4], [[0.1], [0.2], [0.3]], None)

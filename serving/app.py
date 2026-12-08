@@ -79,8 +79,8 @@ class RecommendResponse(BaseModel):
         "점수를 낸 모델 버전. 반환 기록의 model_version에 그대로 저장한다. 다음 페이지도 첫 조회와 같은 값이다."))
     ab_arm: str | None = Field(title="A/B arm", description=(
         "이 독자가 들어간 A/B 테스트 arm(serving/ab.yaml의 name, 예: control, treatment). reader_id로 고정된다. "
-        "다음 페이지는 첫 조회 때의 arm이다. null이면 실험 미참여다(A/B 배포 전에 만든 목록의 다음 페이지). "
-        "arm별 집계에서 null은 뺀다. "
+        "다음 페이지는 첫 조회 때의 arm이다. null이면 실험 미참여다(MODEL_URI 버전 고정 롤백 중이거나, "
+        "A/B 배포 전에 만든 목록의 다음 페이지). arm별 집계에서 null은 뺀다. "
         "모델별 집계는 model_version으로 한다. arm 모델이 없으면 다른 arm 모델로 점수를 내므로 arm과 모델이 다를 수 있다."))
     items: list[RecommendItem] = Field(title="추천 기사 목록", description=(
         "추천 순서대로 정렬한 기사. 최대 size개. 조건에 맞는 기사가 없으면 빈 배열. 이 순서대로 화면에 보여 준다."))
@@ -136,8 +136,9 @@ class Unavailable(BaseModel):
 class RankResponse(BaseModel):
     request_id: str = Field(description="요청의 request_id 그대로")
     model_version: str = Field(description="점수를 낸 모델 버전. 반환 기록의 model_version에 그대로 넣는다.")
-    ab_arm: str = Field(description=(
-        "이 독자가 들어간 A/B 테스트 arm(serving/ab.yaml의 name). reader_id로 고정된다. 이 API는 페이지가 없어 null이 아니다. "
+    ab_arm: str | None = Field(description=(
+        "이 독자가 들어간 A/B 테스트 arm(serving/ab.yaml의 name). reader_id로 고정된다. "
+        "null이면 실험 미참여다(MODEL_URI 버전 고정 롤백 중). arm별 집계에서 null은 뺀다. "
         "모델별 집계는 model_version으로 한다(arm 모델이 없으면 다른 arm 모델로 점수를 낸다)."))
     features_as_of: str = Field(description=(
         "피처 기준 시각. 지금은 임시로 request_time을 그대로 돌려준다. 실제 피처 시각이 될 때까지 DB에 저장하지 않는다(NULL)."))
@@ -264,11 +265,15 @@ def readyz() -> dict:
 
 @app.get("/v1/model", include_in_schema=False, responses=UNAVAILABLE, summary="올라간 모델 버전(운영 확인용)")
 def model_version() -> dict:
-    """A/B arm별로 올라간 모델 버전. 사람이 확인할 때 쓰고 WAS는 부르지 않는다(/v1/recommend 응답에 들어 있다)."""
+    """A/B arm별로 올라간 모델 버전. 사람이 확인할 때 쓰고 WAS는 부르지 않는다(/v1/recommend 응답에 들어 있다).
+
+    ab_enabled가 false면 MODEL_URI 버전 고정 롤백 중이다(pinned_model_uri). 이때 응답 ab_arm은 모두 null이다.
+    """
     if not app.state.ready:
         raise HTTPException(503, detail="not ready")
     router = app.state.router
-    return {"experiment": router.config.experiment, "model_versions": router.versions(),
+    return {"experiment": router.config.experiment, "ab_enabled": not router.pinned,
+            "pinned_model_uri": router.pinned, "model_versions": router.versions(),
             "percents": {arm.name: arm.percent for arm in router.config.arms}}
 
 

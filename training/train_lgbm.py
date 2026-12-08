@@ -161,17 +161,23 @@ def log_mlflow(model, params: dict, metrics: dict, x_valid, y_valid, max_age_day
     challenger = challenger_version(promote, champion, old, version, metrics, min_auc, real_data)
     if challenger:
         client.set_registered_model_alias(name, "challenger", challenger)
-    else:
-        # 이번 valid로 검사하지 않은 예전 challenger가 남아 독자에게 나가지 않게 지운다. alias가 없으면 아무 일도 없다.
+        challenger_note = challenger
+    elif promote:
+        # champion이 바뀌었는데 밀려난 champion이 기준 미달이다. 예전 challenger는 옛 champion과 비교해 진 모델이라
+        # 새 champion과 비교한 적도, 이번 valid로 잰 적도 없다. 남기지 않는다(alias가 없으면 아무 일도 없다).
         client.delete_registered_model_alias(name, "challenger")
+        challenger_note = "없음(alias 삭제)"
+    else:
+        # champion이 그대로다. 예전 challenger는 이 champion과 비교해 기준을 통과한 모델이라 실험을 이어 간다.
+        challenger_note = "그대로"
     print(f"MLflow 등록: {name} version={version}, champion 교체={promote} ({reason}), "
-          f"challenger={challenger or '없음(alias 삭제)'}")
+          f"challenger={challenger_note}")
     return promote
 
 
 def challenger_version(promote: bool, champion, old: dict | None, version: str, metrics: dict,
                        min_auc: float, real_data: bool) -> str | None:
-    """champion 비교에서 진 쪽 버전. None이면 challenger alias를 지운다.
+    """champion 비교에서 진 쪽 버전. None이면 champion을 바꿨을 때만 challenger alias를 지우고, 아니면 그대로 둔다.
 
     진 쪽이 어느 모델이든 같은 기준을 건다: 이번 valid AUC가 min_auc 이상이고, 피처 열이 지금 코드와 같다.
     - 새 모델이 이겼으면 직전 champion. old(이번 valid로 잰 champion 지표)가 있어야 한다(없으면 피처 열이 다르다)

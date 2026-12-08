@@ -159,6 +159,17 @@ class Recommend(unittest.TestCase):
         self.assertEqual((second.ab_arm, second.model_version), (None, "pctr@1"))
         self.assertEqual([i.position for i in second.items], list(range(21, 31)))
 
+    def test_pinned_rollback_is_outside_experiment(self):
+        """MODEL_URI 버전 고정 롤백 중에는 첫 조회·다음 페이지 모두 ab_arm=null이고, /v1/model에 실험 꺼짐이 보인다."""
+        arms = (Arm("control", "champion", 50), Arm("treatment", "challenger", 50))
+        A.app.state.router = Router(Config("e", "s", arms), {"control": self.model, "treatment": self.model},
+                                    pinned="models:/pctr/5")
+        first = self.call(category="정치")
+        second = self.call(category="정치", cursor=first.next_cursor)
+        self.assertEqual((first.ab_arm, second.ab_arm), (None, None))
+        info = A.model_version()
+        self.assertEqual((info["ab_enabled"], info["pinned_model_uri"]), (False, "models:/pctr/5"))
+
     def test_score_does_not_depend_on_candidate_order(self):
         """후보 순서가 바뀌어도 같은 기사는 같은 점수다. position 피처는 모두 SCORE_POSITION이다."""
         sent = []

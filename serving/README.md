@@ -75,13 +75,18 @@ uv run --frozen --extra serving python -c "import json; from serving.app import 
 - 비율을 환경 변수로 두지 않는다. 부하 시험이든 운영이든 같은 비율로 나뉘게 하려는 것이다(12/5 멘토링). 비율을 바꾸면 이미지를 다시 배포한다.
 - `salt`를 바꾸면 독자가 다시 섞인다. 새 실험을 시작할 때만 `experiment`와 같이 바꾼다.
 - `MODEL_URI` 없이 GCS·로컬 파일 모델로 띄우면 모든 arm이 그 모델 하나를 쓴다.
-- challenger alias는 `training/train_lgbm.py`가 붙인다(매일 비교에서 진 쪽, 이번 valid AUC가 하한 이상일 때만. 아니면 alias를 지운다). `train_pctr`는 champion·challenger 중 하나라도 바뀌면 추론 서버를 재시작한다.
+- challenger alias는 `training/train_lgbm.py`가 붙인다(매일 비교에서 진 쪽, 이번 valid AUC가 하한 이상일 때만. 규칙은 `training/README.md`). `train_pctr`는 champion·challenger 중 하나라도 바뀌면 추론 서버를 재시작한다.
 
 ### 롤백
 
-- 특정 버전으로 되돌리기: Deployment env를 `MODEL_URI=models:/pctr/5`(버전 고정)로 바꾼다. `MODEL_URI`가 `models:/pctr@champion`(첫 arm alias)이 아니면 서버는 그 모델 하나를 모든 arm에 쓰고 A/B를 끈다(시작 때 경고 로그). `/v1/model`의 `model_versions`가 모든 arm에서 같은 값인지 확인한다.
-- 버전 고정 중에는 응답 `ab_arm`이 그대로 나오지만 arm 모델이 모두 같다. 그 기간은 arm별 비교에서 뺀다.
-- A/B로 돌아가기: `MODEL_URI=models:/pctr@champion`으로 되돌린다. 모델 자체를 바꾸려면 env 대신 MLflow에서 `champion` alias를 그 버전으로 옮기고 추론 서버를 재시작한다.
+- 특정 버전으로 되돌리기: Deployment env를 `MODEL_URI=models:/pctr/5`(버전 고정)로 바꾼다. Pod template이 바뀌므로 쿠버네티스가 롤링 재시작한다.
+- `MODEL_URI`가 `models:/pctr@champion`(첫 arm alias)이 아니면 서버는 그 모델 하나로 점수를 내고 실험을 끈다(시작 때 경고 로그).
+- 실험을 끈 동안 응답 `ab_arm`과 저장 목록의 arm은 모두 null(실험 미참여)이다. 그래서 롤백 구간 노출은 arm별 집계에서 빠진다.
+- 확인: `/v1/model`이 `"ab_enabled": false`, `"pinned_model_uri": "models:/pctr/5"`를 돌려준다. 반환 기록에는 그 구간의 `model_version`이 `models:/pctr/5`로 남는다(`ab_arm`을 저장하면 null).
+- 롤백 중에도 `train_pctr`는 alias가 바뀌면 추론 서버를 재시작한다. env는 바꾸지 않으므로 서버는 계속 고정 버전을 읽는다.
+- 롤백 해제: 사람이 Deployment env를 `MODEL_URI=models:/pctr@champion`으로 되돌린다(DAG는 env를 바꾸지 않는다). env가 바뀌면 쿠버네티스가 롤링 재시작한다. 그 전에 MLflow에서 `champion`·`challenger` alias가 내보낼 버전을 가리키는지 확인한다.
+- 해제 확인: `/v1/model`이 `"ab_enabled": true`이고 arm별 `model_versions`가 champion·challenger 버전인지 본다.
+- 모델만 바꾸고 A/B는 유지하려면 env 대신 MLflow에서 `champion` alias를 그 버전으로 옮긴다. 다음 `train_pctr` 실행이 재시작한다(바로 내보내려면 `kubectl rollout restart`).
 
 ## 확인
 

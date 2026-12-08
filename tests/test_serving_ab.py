@@ -101,6 +101,7 @@ class LoadRouter(unittest.TestCase):
     def test_each_arm_reads_its_alias(self):
         router = self.load(factory())
         self.assertEqual(router.versions(), {"control": "pctr@champion", "treatment": "pctr@challenger"})
+        self.assertIsNone(router.pinned)
 
     def test_missing_challenger_uses_control_model(self):
         router = self.load(factory(missing=("challenger",)))
@@ -146,6 +147,10 @@ class LoadRouter(unittest.TestCase):
                 self.assertIs(router.models["treatment"], router.models["control"])
                 version = uri.removeprefix("models:/")
                 self.assertEqual(router.versions(), {"control": version, "treatment": version})
+                # 롤백 중에는 실험 미참여(arm=None). 어떤 독자든 고정 모델로 점수를 낸다.
+                self.assertEqual(router.pinned, uri)
+                self.assertEqual({router.pick(f"r{i}")[0] for i in range(200)}, {None})
+                self.assertIs(router.pick("r1")[1], router.models["control"])
 
     def test_model_name_comes_from_model_uri(self):
         self.assertEqual(ab.model_name("models:/pctr@champion"), "pctr")
