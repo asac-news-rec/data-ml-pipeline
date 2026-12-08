@@ -20,10 +20,14 @@ TUNED = ["num_leaves", "learning_rate", "min_data_in_leaf", "feature_fraction",
          "bagging_fraction", "lambda_l1", "lambda_l2"]
 # base에 없으면 이 값으로 0번 trial을 돈다. LightGBM 기본값은 0이지만 log 범위라 하한 1e-8(사실상 0)을 쓴다.
 LGBM_DEFAULTS = {"lambda_l1": 1e-8}
-REPORT_EVERY = 10
+REPORT_EVERY = 10   # pruner에 calib AUC를 알리는 boosting round 간격
 # LightGBM은 leaf마다 histogram을 캐시한다(기본 무제한). num_leaves 255면 1,545열에서 약 400MB가 더 든다(12/8 측정).
 # 학습 Pod limit(5Gi)을 넘지 않게 캐시를 MB 단위로 묶는다. 결과(트리)는 같고 속도만 조금 달라질 수 있다.
-HISTOGRAM_POOL_MB = 256   # pruner에 calib AUC를 알리는 boosting round 간격
+HISTOGRAM_POOL_MB = 256
+# feature_pre_filter=False: min_data_in_leaf를 trial마다 바꿔도 같은 Dataset을 쓸 수 있다.
+# train_lgbm.py의 기본 학습·재학습도 같은 값을 쓴다. 기본값 True는 min_data_in_leaf로 쪼갤 수 없는 피처를
+# Dataset에서 빼서 feature_fraction이 고르는 피처 후보가 달라진다. 그러면 재학습 모델이 best trial을 재현하지 못한다.
+DATASET_PARAMS = {"feature_pre_filter": False}
 
 
 def suggest(trial) -> dict:
@@ -54,7 +58,7 @@ def pruning_callback(trial, optuna):
 def tune(base: dict, x_fit: np.ndarray, y_fit: np.ndarray, x_eval: np.ndarray, y_eval: np.ndarray, *,
          rounds: int, early_stopping: int, trials: int, timeout_s: float, seed: int,
          feature_name: list[str] | None = None) -> tuple[dict, dict]:
-    """(찾은 파라미터 전체, 기록용 요약)을 돌려준다.
+    """(찾은 파라미터 전체, 기록용 요약)을 돌려준다. 끝난 trial이 없으면 찾은 파라미터 자리는 None이다.
 
     x_eval·y_eval은 train 안의 검증 구간(calib)이다. valid를 넘기지 않는다.
     찾은 파라미터 = base에서 TUNED 7개를 바꾸고 histogram_pool_size를 더한 것. objective·seed·num_threads는 base 그대로다.
@@ -63,12 +67,9 @@ def tune(base: dict, x_fit: np.ndarray, y_fit: np.ndarray, x_eval: np.ndarray, y
     import optuna
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-    # feature_pre_filter=False: min_data_in_leaf를 trial마다 바꿔도 같은 Dataset을 쓸 수 있다.
     names = feature_name or "auto"
-    dfit = lgb.Dataset(x_fit, label=y_fit, feature_name=names, params={"feature_pre_filter": False},
-                       free_raw_data=False)
-    deval = lgb.Dataset(x_eval, label=y_eval, feature_name=names, reference=dfit,
-                        params={"feature_pre_filter": False})
+    dfit = lgb.Dataset(x_fit, label=y_fit, feature_name=names, params=DATASET_PARAMS, free_raw_data=False)
+    deval = lgb.Dataset(x_eval, label=y_eval, feature_name=names, reference=dfit, params=DATASET_PARAMS)
 
     def objective(trial) -> float:
         params = base | suggest(trial) | {"metric": "auc", "verbose": -1, "histogram_pool_size": HISTOGRAM_POOL_MB}
@@ -83,20 +84,29 @@ def tune(base: dict, x_fit: np.ndarray, y_fit: np.ndarray, x_eval: np.ndarray, y
         sampler=optuna.samplers.TPESampler(seed=seed, n_startup_trials=min(10, max(trials // 2, 1))),
         pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=REPORT_EVERY * 5),
     )
-    study.enqueue_trial({k: base.get(k, LGBM_DEFAULTS.get(k)) for k in TUNED})   # 0번 trial = 기본 파라미터
+    # 0번 trial = 기본 파라미터. MedianPruner는 완료 trial이 n_startup_trials(5)개가 되기 전에는 끊지 않으므로
+    # 0번 trial은 pruning되지 않는다.
+    study.enqueue_trial({k: base.get(k, LGBM_DEFAULTS.get(k)) for k in TUNED})
     start = time.monotonic()
     study.optimize(objective, n_trials=trials, timeout=timeout_s, gc_after_trial=True)
     seconds = time.monotonic() - start
 
-    states = [t.state for t in study.trials]
-    first = study.trials[0]
+    # 첫 trial 전에 멈추면 enqueue한 0번 trial이 WAITING으로 남는다. 돌지 않은 trial은 세지 않는다.
+    ran = [t for t in study.trials if t.state != optuna.trial.TrialState.WAITING]
+    states = [t.state for t in ran]
+    complete = states.count(optuna.trial.TrialState.COMPLETE)
+    first = ran[0] if ran else None
     summary = {
-        "hpo_trials": len(study.trials),
-        "hpo_complete": states.count(optuna.trial.TrialState.COMPLETE),
+        "hpo_trials": len(ran),
+        "hpo_complete": complete,
         "hpo_pruned": states.count(optuna.trial.TrialState.PRUNED),
         "hpo_seconds": round(seconds, 1),
-        "hpo_best_calib_auc": float(study.best_value),
-        "hpo_default_calib_auc": float(first.value) if first.value is not None else float("nan"),
-        "hpo_best_trial": study.best_trial.number,
+        "hpo_best_calib_auc": float(study.best_value) if complete else float("nan"),
+        "hpo_default_calib_auc": float(first.value) if first and first.value is not None else float("nan"),
+        "hpo_best_trial": study.best_trial.number if complete else -1,
     }
+    if not complete:
+        # 끝난 trial이 없으면(제한 시간이 첫 trial 전에 지남 등) study.best_*가 예외를 낸다.
+        # None을 돌려주고 train_lgbm.py는 기본 파라미터 모델을 그대로 쓴다.
+        return None, summary
     return base | study.best_params | {"histogram_pool_size": HISTOGRAM_POOL_MB}, summary

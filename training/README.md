@@ -26,8 +26,11 @@ uv run --frozen --extra train python training/train_lgbm.py \
 기본 파라미터로 한 번 학습한 뒤, Optuna TPE(베이즈 최적화)로 LightGBM 파라미터를 찾고 그 파라미터로 다시 학습한다. 등록·champion 비교는 다시 학습한 모델로 한다.
 
 - 탐색은 train 안에서만 한다. 학습은 `fit`, 점수는 `calib` AUC(train의 최근 10%)다. `valid`는 탐색에 넘기지 않는다. `valid`에 맞춰 고르면 champion 비교 AUC가 실제보다 좋게 나온다.
-- 탐색 공간: `num_leaves` 15~255, `learning_rate` 0.01~0.2, `min_data_in_leaf`(= min_child_samples) 10~200, `feature_fraction` 0.1~0.8, `bagging_fraction` 0.5~1.0, `lambda_l1`·`lambda_l2` 1e-8~10. 0번 trial은 기본 파라미터다.
-- `--hpo-trials`(환경 변수 `HPO_TRIALS`, 기본 20)와 `--hpo-timeout`(`HPO_TIMEOUT_S`, 기본 600초) 중 먼저 닿는 쪽에서 멈춘다. `0`이면 끈다. Airflow Variable은 `train_hpo_trials`·`train_hpo_timeout_s`다.
+- 탐색 공간: `num_leaves` 15~255, `learning_rate` 0.01~0.2, `min_data_in_leaf`(= min_child_samples) 10~200, `feature_fraction` 0.1~0.8, `bagging_fraction` 0.5~1.0, `lambda_l1`·`lambda_l2` 1e-8~10. 0번 trial은 기본 파라미터다. MedianPruner는 완료 trial이 5개가 되기 전에는 끊지 않으므로 0번 trial은 pruning되지 않는다.
+- `--hpo-trials`(환경 변수 `HPO_TRIALS`, 기본 20)와 `--hpo-timeout`(`HPO_TIMEOUT_S`, 기본 600초) 중 먼저 닿는 쪽에서 멈춘다. Airflow Variable은 `train_hpo_trials`·`train_hpo_timeout_s`다.
+- **탐색을 끄려면 `HPO_TRIALS=0`(`--hpo-trials 0`)을 쓴다.** `HPO_TIMEOUT_S=0`은 끄는 설정이 아니다. HPO를 켠 상태에서 `HPO_TIMEOUT_S`가 0·음수·`inf`·`nan`이면 학습을 시작하기 전에 argparse 에러(종료 코드 2)로 멈춘다.
+- 끝난 trial이 하나도 없으면(예: 첫 trial 전에 제한 시간이 지남) 예외 없이 기본 파라미터 모델을 저장·등록한다. 이때 metric `hpo_complete`는 0이다.
+- `lgb.Dataset`은 탐색과 기본 학습·재학습 모두 `feature_pre_filter=False`로 만든다(`hpo.DATASET_PARAMS`). 그래서 재학습 모델은 best trial의 calib AUC를 그대로 낸다(12/8 `ts_1207`: 0.808524 = 0.808524. 이 설정 전에는 기본값 True로 다시 만들어 0.801802였다). 기본 모델은 0번 trial과 `lambda_l1`(0 대 1e-8)만 달라 calib AUC가 거의 같다(0.807294 대 0.807327).
 - optuna가 없는 학습 이미지(교체 전)에서는 HPO만 건너뛰고 기본 파라미터로 학습한다. 로그에 "HPO 건너뜀"이 남는다.
 - 가망 없는 trial은 10 round마다 calib AUC를 보고 MedianPruner가 끊는다.
 - 메모리: 행렬을 새로 만들지 않는다(이미 만든 fit·calib을 쓴다). leaf histogram 캐시는 `histogram_pool_size=256`MB로 묶는다. 묶지 않으면 `num_leaves` 255 trial에서 약 400MB가 더 든다.
@@ -39,17 +42,18 @@ HPO_TRIALS=20 HPO_TIMEOUT_S=600 uv run --frozen --extra train python training/tr
 uv run --frozen --extra train python training/train_lgbm.py --hpo-trials 0   # 끄기
 ```
 
-12/8 로컬 비교(운영 BigQuery 읽기 + Feast로 `build_training_set.py`와 같은 방식으로 만든 training set, `OMP_NUM_THREADS=2`, 20 trials):
+12/8 로컬 비교(운영 BigQuery 읽기 + Feast로 `build_training_set.py`와 같은 방식으로 만든 training set, `OMP_NUM_THREADS=2`, `HPO_TRIALS=20`, `HPO_TIMEOUT_S=600`, Dataset `feature_pre_filter=False`):
 
-| training set | 행(fit 클릭) | valid AUC 기본 → HPO | trials(완료/pruned) | 학습 시간 기본 → HPO | 최대 메모리 기본 → HPO |
-|---|---|---|---|---|---|
-| 12/8 02:30 운영 실행(v7, 12/7까지 데이터)과 같은 조건 | 64,523 (2,101) | 0.7621 → **0.7676** | 20 (9/11) | 14초 → 195초 | 2.32GB → 2.37GB |
-| 12/6 02:30 실행 시각(12/5까지 데이터), 같은 조건 | 49,423 (1,592) | 0.7584 → **0.7721** | 20 (12/8) | 11초 → 215초 | 1.78GB → 1.87GB |
-| 12/8 실행 시각, `DATA_VALID_FROM` 없이 14일 전체 | 192,485 (6,655) | 0.7350 → **0.7429** | 15 (7/8), 600초에서 멈춤 | 55초 → 766초 | 4.89GB → 4.71GB |
+| training set | 행(fit 클릭) | valid AUC 기본 → HPO | trials(완료/pruned) | HPO 구간 `hpo_seconds` | 전체 시간 기본 → HPO | 최대 메모리 기본 → HPO |
+|---|---|---|---|---|---|---|
+| 12/8 02:30 운영 실행(v7, 12/7까지 데이터)과 같은 조건 | 64,523 (2,101) | 0.7621 → **0.7654** | 20 (9/11) | 414초 | 83초 → 531초 | 2.05GB → 1.93GB |
+| 12/6 02:30 실행 시각(12/5까지 데이터), 같은 조건 | 49,423 (1,592) | 0.7600 → **0.7657** | 20 (12/8) | 513초 | 46초 → 601초 | 1.73GB → 1.69GB |
+| 12/8 실행 시각, `DATA_VALID_FROM` 없이 14일 전체 | 192,485 (6,655) | 0.7422 → **0.7512** | 7 (6/1), 600초 제한에 닿음 | 838초 | 148초 → 1,556초 | 4.79GB → 4.79GB |
 
-- 기본 행의 valid AUC 0.7621은 12/8 02:30 운영 로그(pctr v7)와 같다. 시간·메모리는 `/usr/bin/time`의 wall·max RSS다.
-- 메모리는 HPO보다 training set 크기에 달려 있다. 192,485행은 HPO 없이도 4.89GB라 limit 5Gi에 가깝다(#75).
-- Optuna는 trial 사이에서만 제한 시간을 본다. 그래서 마지막 trial만큼 600초를 넘을 수 있다(위 621초).
+- 기본 행의 valid AUC 0.7621은 12/8 02:30 운영 로그(pctr v7)와 같다. 메모리는 `/usr/bin/time`의 max RSS다.
+- 시간은 `/usr/bin/time`의 wall이다. 이번 측정은 다른 작업과 CPU를 나눠 쓴 상태라 길게 나왔다(같은 `ts_1207` 기본 학습을 한가할 때 다시 재면 22초). 시간은 비교용으로만 본다.
+- 메모리는 HPO보다 training set 크기에 달려 있다. 192,485행은 HPO 없이도 4.79GB라 limit 5Gi에 가깝다(#75).
+- Optuna는 trial 사이에서만 제한 시간을 본다. 그래서 마지막 trial만큼 `HPO_TIMEOUT_S`를 넘을 수 있다. 14일 전체 행은 HPO 구간(`hpo_seconds`)이 838초로 600초를 238초 넘었다. 전체 시간은 여기에 기본 학습·재학습이 더해진다.
 
 ## MLflow (선택)
 

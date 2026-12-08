@@ -63,6 +63,29 @@ class Tune(unittest.TestCase):
                               early_stopping=5, trials=1000, timeout_s=0.5, seed=1)
         self.assertLess(summary["hpo_trials"], 1000)
 
+    def test_no_complete_trial_returns_none(self):
+        # 제한 시간 0이면 Optuna가 trial을 하나도 돌리지 않는다. study.best_value 예외 대신 None을 돌려준다.
+        x, y = toy(1500, 3)
+        params, summary = hpo.tune(BASE, x[:1000], y[:1000], x[1000:], y[1000:], rounds=20,
+                                   early_stopping=5, trials=5, timeout_s=0, seed=1)
+        self.assertIsNone(params)
+        self.assertEqual((summary["hpo_trials"], summary["hpo_complete"], summary["hpo_best_trial"]), (0, 0, -1))
+        self.assertTrue(np.isnan(summary["hpo_best_calib_auc"]))
+
+    def test_retrain_reproduces_search(self):
+        # min_data_in_leaf로 쪼갤 수 없는 희소 피처가 있어도 train_lgbm.fit_and_calibrate가 탐색과 같은 Dataset 설정을 써서
+        # 0번 trial 파라미터는 0번 trial, 찾은 파라미터는 best trial의 calib AUC를 그대로 낸다.
+        rng = np.random.default_rng(0)
+        x = rng.normal(size=(3000, 30))
+        x[:, 10:] = np.where(rng.random((3000, 20)) < 0.008, rng.normal(size=(3000, 20)), 0)
+        y = (rng.random(3000) < 1 / (1 + np.exp(-2 * x[:, 0] - x[:, 1]))).astype(int)
+        fit, ev = (x[:2000], y[:2000]), (x[2000:], y[2000:])
+        tuned, summary = hpo.tune(BASE, *fit, *ev, rounds=100, early_stopping=10, trials=6, timeout_s=60, seed=1)
+        kw = {"names": [f"f{i}" for i in range(30)], "rounds": 100, "early_stopping": 10}
+        for params, key in [(BASE | hpo.LGBM_DEFAULTS, "hpo_default_calib_auc"), (tuned, "hpo_best_calib_auc")]:
+            model = T.fit_and_calibrate(params, *fit, *ev, **kw)[0]
+            self.assertAlmostEqual(model.best_score["valid_0"]["auc"], summary[key], places=10)
+
 
 def fake_training_set(path: Path) -> None:
     """serving/matrix.py 열을 가진 작은 training set. 임베딩은 비워 둔다(NaN)."""
@@ -124,6 +147,35 @@ class TrainWithHpo(unittest.TestCase):
         with mock.patch.dict("os.environ", {"HPO_TRIALS": "0"}):
             calls, _ = self.run_main()
         self.assertEqual(calls, [])
+
+    def test_bad_timeout_is_rejected_before_training(self):
+        for value in ["0", "-1", "inf", "nan"]:
+            with self.subTest(value=value), mock.patch.object(T, "fit_and_calibrate") as fit, \
+                    mock.patch.dict("os.environ", {"HPO_TIMEOUT_S": value}):
+                with self.assertRaises(SystemExit) as ctx:
+                    self.run_main("--hpo-trials", "2")
+                self.assertEqual(ctx.exception.code, 2)   # argparse 에러
+                fit.assert_not_called()
+        with mock.patch.object(T, "fit_and_calibrate") as fit, self.assertRaises(SystemExit):
+            self.run_main("--hpo-trials", "-1")
+        fit.assert_not_called()
+
+    def test_zero_timeout_is_fine_when_hpo_is_off(self):
+        with mock.patch.dict("os.environ", {"HPO_TIMEOUT_S": "0"}):
+            calls, logged = self.run_main("--hpo-trials", "0")
+        self.assertEqual(calls, [])
+        self.assertIn("valid_auc", logged["metrics"])
+
+    def test_no_complete_trial_keeps_default_model(self):
+        # 어떤 이유로든 끝난 trial이 없으면 예외 없이 기본 파라미터 모델을 저장·등록한다
+        real = hpo.tune
+        with mock.patch.object(hpo, "tune", lambda *a, **kw: real(*a, **kw | {"timeout_s": 0})):
+            _, logged = self.run_main("--hpo-trials", "2")
+        metrics = logged["metrics"]
+        self.assertEqual(metrics["hpo_complete"], 0)
+        self.assertEqual(metrics["valid_auc"], metrics["default_valid_auc"])
+        self.assertEqual(logged["params"]["learning_rate"], 0.05)
+        self.assertNotIn("histogram_pool_size", logged["params"])
 
     def test_missing_optuna_skips_hpo(self):
         # optuna가 없는 옛 학습 이미지: HPO만 건너뛰고 기본 파라미터로 학습한다
