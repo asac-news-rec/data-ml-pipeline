@@ -10,17 +10,23 @@ TRAIN_INCLUDE_SIMULATOR)와 같은 Feast point-in-time join으로 만든다. 입
 training/train_lgbm.py가 champion 나이(age_days)를 재는 방법과 같다. 0 = 만들어진 뒤 첫 24시간.
 같은 행에서 그때 가장 최근 버전(fresh)의 AUC도 같이 재서 차이(delta_auc)를 낸다. 날마다 데이터가 달라
 AUC 절대값이 흔들리므로, 같은 행끼리 비교한 delta_auc를 기준으로 본다.
+fresh 후보는 --versions와 상관없이 등록된 전체 버전 중 학습 valid AUC >= --min-auc인 버전이다
+(training/train_lgbm.py should_promote가 champion으로 고를 수 있는 버전). --versions는 표에 낼 버전만 정한다.
+
+--eval-set 캐시 옆에 생성 조건(<eval-set>.meta.json)을 남기고, 다시 쓸 때 지금 조건과 다르면 멈춘다.
 
 실행 (MLflow는 bastion 포트포워딩 등으로 열어 둔다):
   GCP_PROJECT_ID=final-project-513508 FEAST_REGISTRY_PATH=gs://.../feast/registry.pb \\
   FEAST_BQ_TEMP_DATASET=dev_yoonmo MLFLOW_TRACKING_URI=http://localhost:5000 \\
-  python training/freshness.py --versions 1-7 --eval-set /tmp/eval.parquet --out-dir /tmp/freshness
+  python training/freshness.py --versions 1-7 --start 2026-12-01T02:30+09:00 --end 2026-12-08T15:00+09:00 \\
+    --eval-set /tmp/eval.parquet --out-dir /tmp/freshness
 
 결과: <out-dir>/freshness.csv (버전·경과일별 한 행), <out-dir>/freshness.md (표)
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -109,28 +115,42 @@ def auc_se(auc: float, pos: int, neg: int) -> float:
     return float(np.sqrt(max(var, 0.0)))
 
 
+def passes_min_auc(m: dict, min_auc: float) -> bool:
+    """학습 valid AUC가 min_auc 이상인지. 없거나 NaN이면 False(train_lgbm.should_promote도 NaN을 막는다)."""
+    auc = m.get("valid_auc")
+    return auc is not None and bool(auc >= min_auc)
+
+
+def fresh_candidates(models: list[dict], min_auc: float) -> list[dict]:
+    """fresh(그때 최신) 비교 기준 후보. 품질 하한을 넘어 champion이 될 수 있던 버전만 남긴다."""
+    return [m for m in models if passes_min_auc(m, min_auc)]
+
+
 def fresh_predictions(when: pd.Series, models: list[dict], preds: dict[int, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
     """행마다 그 served 시각에 가장 최근이던 버전(created <= served_at)의 예측과 그 버전 번호.
 
-    매일 재학습해서 늘 최신 버전을 쓰는 경우의 예측이다. 그때 있던 버전이 없으면 NaN·0이다.
+    models에는 fresh 후보(fresh_candidates)를 넘긴다. 매일 재학습해서 늘 최신 버전을 쓰는 경우의 예측이다.
+    그때 있던 후보가 없으면 NaN·0이다.
     """
     p, which = np.full(len(when), np.nan), np.zeros(len(when), dtype=int)
-    for m in sorted(models, key=lambda m: m["created"]):
+    for m in sorted(models, key=lambda m: (m["created"], m["version"])):
         later = (when >= m["created"]).to_numpy()
         p[later], which[later] = preds[m["version"]][later], m["version"]
     return p, which
 
 
 def freshness_table(df: pd.DataFrame, models: list[dict], preds: dict[int, np.ndarray],
-                    min_clicks: int = 20) -> pd.DataFrame:
-    """버전 × 경과일 표(긴 형식). models: [{"version", "created"(UTC Timestamp), ...}].
+                    min_clicks: int = 20, candidates: list[dict] | None = None) -> pd.DataFrame:
+    """버전 × 경과일 표(긴 형식). models: 표에 낼 버전 [{"version", "created"(UTC Timestamp), ...}].
 
-    같은 칸의 행을 행마다 그때 가장 최근 버전(fresh)으로 점수 매긴 AUC도 재서 delta_auc = auc - fresh_auc를 낸다.
-    경과일 0인 칸은 대부분 자기 자신이 fresh라 delta_auc가 0에 가깝다.
+    candidates: fresh 비교 기준 후보(없으면 models). preds에는 models와 candidates 모두의 예측이 있어야 한다.
+    같은 칸의 행을 행마다 그때 가장 최근 후보(fresh)로 점수 매긴 AUC도 재서 delta_auc = auc - fresh_auc를 낸다.
+    칸에 fresh 후보가 아직 없던 행이 섞이면 fresh가 있는 행만으로 양쪽 AUC를 다시 재서 delta_auc를 낸다(fresh_rows).
     """
     when = pd.to_datetime(df["event_timestamp"], utc=True)
     y = df["label"].to_numpy(int)
-    fresh_p, fresh_v = fresh_predictions(when, models, preds)
+    fresh_p, fresh_v = fresh_predictions(when, models if candidates is None else candidates, preds)
+    has_fresh = ~np.isnan(fresh_p)
     rows = []
     for m in models:
         age = (when - m["created"]).dt.total_seconds() // 86400
@@ -138,10 +158,14 @@ def freshness_table(df: pd.DataFrame, models: list[dict], preds: dict[int, np.nd
             mask = (age == k).to_numpy()
             begin = m["created"] + pd.Timedelta(days=k)
             row = {"version": m["version"], "age_days": k, "from_kst": begin.tz_convert(KST).strftime("%m-%d %H:%M"),
-                   "fresh_versions": "/".join(f"v{v}" for v in sorted(set(fresh_v[mask])))}
-            row |= _metrics(y[mask], preds[m["version"]][mask], min_clicks)
-            row["fresh_auc"] = _metrics(y[mask], fresh_p[mask], min_clicks)["auc"]
-            row["delta_auc"] = row["auc"] - row["fresh_auc"]
+                   "fresh_versions": "/".join(f"v{v}" for v in sorted(set(fresh_v[mask])) if v)}
+            own = preds[m["version"]]
+            row |= _metrics(y[mask], own[mask], min_clicks)
+            both = mask & has_fresh
+            row["fresh_rows"] = int(both.sum())
+            row["fresh_auc"] = _metrics(y[both], fresh_p[both], min_clicks)["auc"] if both.any() else np.nan
+            same = row["auc"] if row["fresh_rows"] == row["rows"] else _metrics(y[both], own[both], min_clicks)["auc"]
+            row["delta_auc"] = same - row["fresh_auc"]
             rows.append(row)
     table = pd.DataFrame(rows)
     if not table.empty:
@@ -151,11 +175,12 @@ def freshness_table(df: pd.DataFrame, models: list[dict], preds: dict[int, np.nd
     return table
 
 
-def to_markdown(table: pd.DataFrame, models: list[dict], min_auc: float = 0.55) -> str:
+def to_markdown(table: pd.DataFrame, models: list[dict], min_auc: float = 0.55,
+                candidates: list[dict] | None = None) -> str:
     """버전 × 경과일 AUC·행 수·delta_auc·self_drift 표와 경과일별 요약.
 
-    요약에서는 학습 때 valid AUC가 min_auc(training/train_lgbm.py --min-auc) 미만이라 champion이 될 수 없던
-    버전을 뺀다.
+    요약에서는 학습 때 valid AUC가 min_auc(training/train_lgbm.py --min-auc) 미만이거나 없어 champion이 될 수
+    없던 버전을 뺀다. candidates를 주면 fresh 비교 기준 후보 목록을 함께 적는다.
     """
     def grid(col: str, fmt: str) -> str:
         pivot = table.pivot(index="version", columns="age_days", values=col)
@@ -167,7 +192,7 @@ def to_markdown(table: pd.DataFrame, models: list[dict], min_auc: float = 0.55) 
             lines.append(f"| {label} | " + " | ".join("" if pd.isna(x) else format(x, fmt) for x in r) + " |")
         return "\n".join(lines)
 
-    weak = sorted(m["version"] for m in models if m.get("valid_auc") is not None and m["valid_auc"] < min_auc)
+    weak = sorted(m["version"] for m in models if not passes_min_auc(m, min_auc))
     older = table[(table["age_days"] > 0) & ~table["version"].isin(weak)].dropna(subset=["delta_auc"])
     summary = older.groupby("age_days").agg(cells=("delta_auc", "size"), mean_delta=("delta_auc", "mean"),
                                             min_delta=("delta_auc", "min"), mean_drift=("self_drift", "mean"),
@@ -177,6 +202,9 @@ def to_markdown(table: pd.DataFrame, models: list[dict], min_auc: float = 0.55) 
     lines += [f"| {k}일 | {int(r.cells)} | {r.mean_delta:+.4f} | {r.min_delta:+.4f} | {r.mean_drift:+.4f} "
               f"| {r.se:.4f} | {int(r.rows):,} |" for k, r in summary.iterrows()]
     note = (f"\n\n요약에서 뺀 버전(학습 valid AUC < {min_auc}): {', '.join(f'v{v}' for v in weak)}" if weak else "")
+    if candidates is not None:
+        names = ", ".join(f"v{m['version']}" for m in sorted(candidates, key=lambda m: m["version"])) or "없음"
+        note += f"\n\nfresh 비교 기준 후보(등록된 전체 버전 중 학습 valid AUC >= {min_auc}): {names}"
     return ("## 버전 × 경과일 AUC\n\n" + grid("auc", ".4f")
             + "\n\n## 버전 × 경과일 행 수\n\n" + grid("rows", ",.0f")
             + "\n\n## 같은 행을 그때 가장 최근 버전으로 점수 매긴 AUC 대비 차이 (delta_auc)\n\n" + grid("delta_auc", "+.4f")
@@ -185,12 +213,9 @@ def to_markdown(table: pd.DataFrame, models: list[dict], min_auc: float = 0.55) 
 
 
 def load_models(name: str, versions: list[int]) -> list[dict]:
-    """MLflow 레지스트리에서 버전별 Booster, creation_timestamp, 학습 때 valid_auc를 읽는다."""
+    """MLflow 레지스트리에서 버전별 creation_timestamp, 학습 때 valid_auc를 읽는다. Booster는 load_booster로 따로 읽는다."""
     import mlflow
-    import mlflow.lightgbm
     from mlflow import MlflowClient
-
-    from training.train_lgbm import as_booster
 
     mlflow.set_tracking_uri(os.environ["MLFLOW_TRACKING_URI"])
     client = MlflowClient()
@@ -199,9 +224,18 @@ def load_models(name: str, versions: list[int]) -> list[dict]:
         mv = client.get_model_version(name, str(v))
         run = client.get_run(mv.run_id) if mv.run_id else None
         models.append({"version": v, "created": pd.Timestamp(mv.creation_timestamp, unit="ms", tz="UTC"),
-                       "valid_auc": run.data.metrics.get("valid_auc") if run else None,
-                       "booster": as_booster(mlflow.lightgbm.load_model(f"models:/{name}/{v}"))})
+                       "valid_auc": run.data.metrics.get("valid_auc") if run else None})
     return models
+
+
+def load_booster(name: str, version: int):
+    import mlflow
+    import mlflow.lightgbm
+
+    from training.train_lgbm import as_booster
+
+    mlflow.set_tracking_uri(os.environ["MLFLOW_TRACKING_URI"])
+    return as_booster(mlflow.lightgbm.load_model(f"models:/{name}/{version}"))
 
 
 def registered_versions(name: str) -> list[int]:
@@ -212,11 +246,55 @@ def registered_versions(name: str) -> list[int]:
     return [int(mv.version) for mv in MlflowClient().search_model_versions(f"name='{name}'")]
 
 
+def clean_dataset() -> str:
+    return os.environ.get("CLEAN_BQ_DATASET", "clean")
+
+
+def eval_meta(start: datetime, end: datetime, wait_hours: int, include_simulator: bool, dataset: str) -> dict:
+    """평가 데이터 생성 조건. 캐시를 다시 쓸 때 이 값이 모두 같아야 한다. 시각은 UTC ISO 문자열로 맞춘다."""
+    return {"start": start.astimezone(timezone.utc).isoformat(), "end": end.astimezone(timezone.utc).isoformat(),
+            "label_wait_hours": int(wait_hours), "include_simulator": bool(include_simulator),
+            "clean_dataset": dataset}
+
+
+def meta_path(eval_set: Path) -> Path:
+    return eval_set.with_name(eval_set.name + ".meta.json")
+
+
+def check_eval_meta(eval_set: Path, want: dict) -> None:
+    """캐시 옆 메타 파일의 생성 조건이 want와 다르거나 메타가 없으면 멈춘다."""
+    path = meta_path(eval_set)
+    hint = "조건을 맞추거나 --rebuild-eval-set으로 다시 만든다"
+    if not path.exists():
+        raise SystemExit(f"{eval_set}의 생성 조건 파일({path.name})이 없다. {hint}")
+    have = json.loads(path.read_text())
+    diff = [f"{k}: 캐시 {have.get(k)!r} ≠ 지금 {v!r}" for k, v in want.items() if have.get(k) != v]
+    if diff:
+        raise SystemExit(f"{eval_set}의 생성 조건이 지금 실행과 다르다. {hint}\n  " + "\n  ".join(diff))
+
+
+def load_or_build_eval_set(eval_set: Path | None, want: dict, rebuild: bool, build) -> pd.DataFrame:
+    """eval_set이 있고 조건이 같으면 다시 쓰고, 없거나 rebuild면 build()로 만들어 메타와 함께 저장한다."""
+    if eval_set and eval_set.exists() and not rebuild:
+        check_eval_meta(eval_set, want)
+        df = pd.read_parquet(eval_set)
+        print(f"평가 데이터 다시 씀: {eval_set} {len(df):,}행")
+        return df
+    df = build()
+    if eval_set:
+        eval_set.parent.mkdir(parents=True, exist_ok=True)
+        meta_path(eval_set).unlink(missing_ok=True)   # parquet 쓰기가 중간에 실패하면 메타 없는 파일로 남게 한다
+        df.to_parquet(eval_set, index=False)
+        meta_path(eval_set).write_text(json.dumps(want | {"rows": len(df)}, ensure_ascii=False, indent=1) + "\n")
+        print(f"평가 데이터 저장: {eval_set} (조건 {meta_path(eval_set).name})")
+    return df
+
+
 def build_eval_set(start: datetime, end: datetime, wait_hours: int, include_simulator: bool) -> pd.DataFrame:
-    """build_training_set과 같은 쿼리·Feast join으로 평가 데이터를 만든다(split 열은 모두 valid)."""
+    """build_training_set과 같은 쿼리·Feast join으로 평가 데이터를 만든다(valid_from=stop이라 split 열은 모두 train)."""
     project = os.environ["GCP_PROJECT_ID"]
     w = eval_window(start, end, wait_hours)
-    rows = B.query_rows(project, os.environ.get("CLEAN_BQ_DATASET", "clean"), w, include_simulator)
+    rows = B.query_rows(project, clean_dataset(), w, include_simulator)
     entity = B.entity_frame(rows, w["valid_from"])
     print(f"impression {len(entity):,}행, 클릭 {int(entity['label'].sum()):,}, 가상 독자 "
           f"{int(entity['simulated'].sum()):,}행, {w['start']:%m-%d %H:%M} ~ {w['stop']:%m-%d %H:%M} UTC")
@@ -228,7 +306,8 @@ def build_eval_set(start: datetime, end: datetime, wait_hours: int, include_simu
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--model-name", default=os.environ.get("MODEL_NAME", "pctr"))
-    parser.add_argument("--versions", help="예: 1-7 또는 2,4,6. 없으면 등록된 버전 전부")
+    parser.add_argument("--versions", help="표에 낼 버전. 예: 1-7 또는 2,4,6. 없으면 등록된 버전 전부. "
+                        "fresh 비교 기준 후보는 이 값과 상관없이 등록된 전체 버전 중 --min-auc 이상이다")
     parser.add_argument("--start", type=datetime.fromisoformat,
                         help="평가 데이터 시작(시간대 포함). 없으면 가장 오래된 버전이 만들어진 시각")
     parser.add_argument("--end", type=datetime.fromisoformat, help="평가 데이터 끝(시간대 포함). 없으면 지금")
@@ -237,37 +316,44 @@ def main() -> None:
                         default=os.environ.get("TRAIN_INCLUDE_SIMULATOR", "false").strip().lower(),
                         help="가상 독자 로그를 넣을지. 학습(train_include_simulator)과 같게 둔다")
     parser.add_argument("--real-only", action="store_true", help="평가 데이터에서 simulated 행을 뺀다")
-    parser.add_argument("--eval-set", type=Path, help="평가 데이터 parquet. 있으면 다시 쓰고, 없으면 만들어 저장한다")
+    parser.add_argument("--eval-set", type=Path,
+                        help="평가 데이터 parquet. 있고 생성 조건(<파일>.meta.json)이 같으면 다시 쓰고, 없으면 만들어 저장한다")
+    parser.add_argument("--rebuild-eval-set", action="store_true",
+                        help="--eval-set 파일이 있어도 다시 만들어 덮어쓴다(생성 조건이 다를 때)")
     parser.add_argument("--min-clicks", type=int, default=20, help="칸마다 AUC를 잴 최소 클릭·미클릭 수")
     parser.add_argument("--min-auc", type=float, default=0.55,
-                        help="요약에서 뺄 버전 기준(학습 valid AUC). training/train_lgbm.py --min-auc와 같다")
+                        help="품질 하한(학습 valid AUC). 미달 버전은 fresh 후보와 요약에서 뺀다. "
+                        "training/train_lgbm.py --min-auc와 같다")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "models/freshness")
     args = parser.parse_args()
 
     if not os.environ.get("MLFLOW_TRACKING_URI"):
         raise SystemExit("MLFLOW_TRACKING_URI가 없다")
-    versions = parse_versions(args.versions, registered_versions(args.model_name))
-    models = load_models(args.model_name, versions)
+    available = registered_versions(args.model_name)
+    versions = parse_versions(args.versions, available)
+    every = {m["version"]: m for m in load_models(args.model_name, sorted(available))}
+    models = [every[v] for v in versions]
+    candidates = fresh_candidates(list(every.values()), args.min_auc)
+    used = {m["version"]: m for m in models + candidates}
+    for m in used.values():
+        m["booster"] = load_booster(args.model_name, m["version"])
+    print("표에 낼 버전:", ", ".join(f"v{v}" for v in versions), "/ fresh 후보(학습 valid AUC >=",
+          f"{args.min_auc}):", ", ".join(f"v{m['version']}" for m in candidates) or "없음")
     start = args.start or min(m["created"] for m in models).to_pydatetime()
     end = args.end or datetime.now(timezone.utc)
 
-    if args.eval_set and args.eval_set.exists():
-        df = pd.read_parquet(args.eval_set)
-        print(f"평가 데이터 다시 씀: {args.eval_set} {len(df):,}행")
-    else:
-        df = build_eval_set(start, end, args.label_wait_hours, args.include_simulator == "true")
-        if args.eval_set:
-            args.eval_set.parent.mkdir(parents=True, exist_ok=True)
-            df.to_parquet(args.eval_set, index=False)
-            print(f"평가 데이터 저장: {args.eval_set}")
+    include_simulator = args.include_simulator == "true"
+    want = eval_meta(start, end, args.label_wait_hours, include_simulator, clean_dataset())
+    df = load_or_build_eval_set(args.eval_set, want, args.rebuild_eval_set,
+                                lambda: build_eval_set(start, end, args.label_wait_hours, include_simulator))
     if args.real_only:
         df = df[~df["simulated"].astype(bool)].reset_index(drop=True)
         print(f"simulated 행을 뺐다: {len(df):,}행 남음")
 
-    table = freshness_table(df, models, predict_all(df, models), args.min_clicks)
+    table = freshness_table(df, models, predict_all(df, list(used.values())), args.min_clicks, candidates)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     table.to_csv(args.out_dir / "freshness.csv", index=False)
-    md = to_markdown(table, models, args.min_auc)
+    md = to_markdown(table, models, args.min_auc, candidates)
     (args.out_dir / "freshness.md").write_text(md)
     print(md)
     print(f"저장: {args.out_dir / 'freshness.csv'}, {args.out_dir / 'freshness.md'}")

@@ -45,7 +45,8 @@ MLflow 서버는 클러스터 안에서만 접근된다. 로컬에서는 `MLFLOW
 
 - 평가 데이터는 `build_training_set.py`와 같은 쿼리(label, 시험·수집기 독자 제외)와 같은 Feast join으로 만든다. `--include-simulator`는 학습(`train_include_simulator`)과 같게 둔다.
 - 경과일 = (served_at − 버전 `creation_timestamp`)을 24시간 단위로 내림한 값이다. `train_lgbm.py`가 champion 나이를 재는 방법과 같다.
-- `delta_auc`: 같은 행을 그때 가장 최근 버전으로 점수 매긴 AUC 대비 차이. `self_drift`: 같은 버전의 경과일 0 AUC 대비 차이.
+- `delta_auc`: 같은 행을 그때 가장 최근 버전(fresh)으로 점수 매긴 AUC 대비 차이. `self_drift`: 같은 버전의 경과일 0 AUC 대비 차이.
+- fresh 후보는 `--versions`와 상관없이 등록된 전체 버전 중 학습 valid AUC가 `--min-auc`(0.55) 이상인 버전이다(`train_lgbm.py`가 champion으로 고를 수 있는 버전). `--versions`는 표에 낼 버전만 정한다.
 - `auc_se`(Hanley–McNeil 표준오차)로 날마다 흔들리는 폭이 우연인지 가늠한다.
 
 로컬에서 돌리는 법(읽기 전용. Feast BigQuery 임시 표만 `dev_yoonmo`에 생긴다):
@@ -60,10 +61,12 @@ GCP_PROJECT_ID=final-project-513508 \
   MLFLOW_TRACKING_URI=http://localhost:5000 \
   uv run --frozen --extra train python training/freshness.py \
     --versions 2-7 --include-simulator true \
+    --start 2026-12-01T02:30:00+09:00 --end 2026-12-08T15:00:00+09:00 \
     --eval-set models/freshness/eval.parquet --out-dir models/freshness
 ```
 
-- `--eval-set` 파일이 있으면 BigQuery·Feast를 다시 부르지 않는다. `--real-only`는 가상 독자 행을 뺀다.
+- `--eval-set` 파일이 있으면 BigQuery·Feast를 다시 부르지 않는다. 옆 `<파일>.meta.json`에 생성 조건(`--start`·`--end`·`--label-wait-hours`·`--include-simulator`·`CLEAN_BQ_DATASET`)을 남기고, 다시 쓸 때 하나라도 다르거나 메타가 없으면 멈춘다. `--end`를 안 주면 "지금"이라 캐시를 다시 쓰려면 `--start`·`--end`를 메타 값으로 준다. 조건을 바꿀 때는 `--rebuild-eval-set`으로 다시 만든다.
+- `--real-only`는 가상 독자 행을 뺀다.
 - 결과는 `<out-dir>/freshness.csv`(버전·경과일별 한 행)와 `freshness.md`(표)다. 요약에서는 학습 valid AUC가 `--min-auc`(0.55) 미만인 버전을 뺀다.
 
 ## 매일 자동 학습 (`dags/train_pctr.py`)
