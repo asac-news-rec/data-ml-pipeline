@@ -4,6 +4,7 @@ from datetime import timedelta
 
 from airflow.providers.standard.sensors.date_time import DateTimeSensorAsync
 from airflow.sdk import DAG, task
+from airflow.timetables.trigger import DeltaTriggerTimetable
 from kubernetes.client import models as k8s
 import pendulum
 
@@ -12,7 +13,8 @@ with DAG(
     dag_id="collect_naver_news_postgres",
     description="30분 이상 무작위 대기·네이버 원문 수집·AI 보강·PostgreSQL 적재",
     start_date=pendulum.datetime(2026, 12, 7, tz="Asia/Seoul"),
-    schedule="@continuous",
+    # 기존 cron의 지점 실행 이력과 논리 시각이 겹치지 않도록 다음 지점으로 전진합니다.
+    schedule=DeltaTriggerTimetable(timedelta(minutes=30)),
     catchup=False,
     max_active_runs=1,
     is_paused_upon_creation=True,

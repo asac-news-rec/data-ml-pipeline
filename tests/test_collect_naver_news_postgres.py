@@ -1,5 +1,6 @@
 """네이버 수집 DAG의 공유 설정·최종 Pod·실행 인자 전달을 확인합니다."""
 
+from datetime import timedelta
 from pathlib import Path
 import runpy
 import subprocess
@@ -10,6 +11,8 @@ from unittest.mock import MagicMock, patch
 
 from airflow.sdk import DAG
 from airflow.exceptions import TaskDeferred
+from airflow.timetables.base import DataInterval, TimeRestriction
+from airflow.timetables.trigger import CronTriggerTimetable
 from airflow.serialization.serialized_objects import DagSerialization
 from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
 from jinja2 import UndefinedError
@@ -35,8 +38,7 @@ class DagTests(unittest.TestCase):
         self.assertTrue(dag.is_paused_upon_creation)
         self.assertEqual(dag.max_active_runs, 1)
         self.assertFalse(dag.catchup)
-        self.assertEqual(dag.schedule, "@continuous")
-        self.assertEqual(type(dag.timetable).__name__, "ContinuousTimetable")
+        self.assertEqual(type(dag.timetable).__name__, "DeltaTriggerTimetable")
         self.assertEqual(task.upstream_task_ids, {"wait_for_collection"})
         self.assertEqual(dag.get_task("wait_for_collection").upstream_task_ids, {"plan_collection_time"})
         self.assertEqual(task.op_kwargs["run_id"], "collect_naver_news_postgres:manual__same-run")
@@ -138,7 +140,7 @@ class DagTests(unittest.TestCase):
     def test_serialization_preserves_schedule_and_wait_graph(self) -> None:
         dag, _, _ = load()
         restored = DagSerialization.deserialize_dag(DagSerialization.serialize_dag(dag))
-        self.assertEqual(type(restored.timetable).__name__, "ContinuousTimetable")
+        self.assertEqual(type(restored.timetable).__name__, "DeltaTriggerTimetable")
         self.assertEqual(restored.max_active_runs, 1)
         self.assertEqual(restored.get_task("collect_and_store").upstream_task_ids, {"wait_for_collection"})
 
@@ -160,6 +162,42 @@ class DagTests(unittest.TestCase):
                     "--completed-retention-days": "10"}
         for flag, value in expected.items():
             self.assertEqual(command[command.index(flag) + 1], value)
+
+
+    def test_existing_cron_point_does_not_reuse_completed_logical_date(self) -> None:
+        dag, _, _ = load()
+        restored = DagSerialization.deserialize_dag(DagSerialization.serialize_dag(dag))
+        timetable = restored.timetable
+        previous = pendulum.datetime(2026, 12, 8, 9, 3, tz="Asia/Seoul")
+        restriction = TimeRestriction(
+            earliest=pendulum.datetime(2026, 12, 7, tz="Asia/Seoul"), latest=None, catchup=False,
+        )
+        # 운영에 사용하던 실제 cron timetable로 09:03의 지점 구간을 재현합니다.
+        legacy = CronTriggerTimetable("3,17,34,52 * * * *", timezone="Asia/Seoul")
+        with patch("airflow.timetables.trigger.utcnow", return_value=previous):
+            legacy_run = legacy.next_dagrun_info(last_automated_data_interval=None, restriction=restriction)
+        self.assertEqual(legacy_run.data_interval, DataInterval.exact(previous))
+        now = previous.add(minutes=40)
+        with patch("airflow.timetables.trigger.utcnow", return_value=now):
+            first = timetable.next_dagrun_info(
+                last_automated_data_interval=legacy_run.data_interval, restriction=restriction,
+            )
+        self.assertIsNotNone(first)
+        self.assertGreater(first.logical_date, previous)
+        self.assertEqual(first.run_after, now)
+        self.assertEqual(first.data_interval.start, first.data_interval.end)
+        # 첫 실행 완료 후에도 이전 실행의 논리 시각을 재사용하지 않습니다.
+        with patch("airflow.timetables.trigger.utcnow", return_value=now.add(minutes=50)):
+            second = timetable.next_dagrun_info(
+                last_automated_data_interval=first.data_interval, restriction=restriction,
+            )
+        self.assertGreater(second.logical_date, first.logical_date)
+        # 짧게 실패한 회차도 기반 트리거가 30분보다 촘촘하게 반복되지 않습니다.
+        with patch("airflow.timetables.trigger.utcnow", return_value=now.add(minutes=5)):
+            early = timetable.next_dagrun_info(
+                last_automated_data_interval=first.data_interval, restriction=restriction,
+            )
+        self.assertGreaterEqual(early.run_after - first.run_after, timedelta(minutes=30))
 
 
 if __name__ == "__main__":
