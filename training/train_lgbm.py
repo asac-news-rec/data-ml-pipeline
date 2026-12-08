@@ -106,9 +106,10 @@ def as_booster(loaded):
 
 def log_mlflow(model, params: dict, metrics: dict, x_valid, y_valid, max_age_days: float,
                min_auc: float, max_auc_drop: float, real_data: bool = True) -> bool:
-    """기록·등록하고 추론 서버가 새 모델을 읽어야 하면 True.
+    """기록·등록하고 champion을 새 모델로 옮겼으면 True.
 
     real_data가 False면(실제 로그로 만든 training set이 아니면) 등록만 하고 champion은 옮기지 않는다.
+    A/B 테스트(serving/ab.yaml)용으로 비교에서 진 쪽에 challenger alias를 붙인다(challenger_version).
     """
     uri = os.environ.get("MLFLOW_TRACKING_URI")
     if not uri:
@@ -157,8 +158,29 @@ def log_mlflow(model, params: dict, metrics: dict, x_valid, y_valid, max_age_day
     version = str(info.registered_model_version)
     if promote:
         client.set_registered_model_alias(name, "champion", version)
-    print(f"MLflow 등록: {name} version={version}, champion 교체={promote} ({reason})")
+    challenger = challenger_version(promote, champion, version, metrics, min_auc, real_data, schema_changed)
+    if challenger:
+        client.set_registered_model_alias(name, "challenger", challenger)
+    print(f"MLflow 등록: {name} version={version}, champion 교체={promote} ({reason}), "
+          f"challenger={challenger or '그대로'}")
     return promote
+
+
+def challenger_version(promote: bool, champion, version: str, metrics: dict, min_auc: float,
+                       real_data: bool, schema_changed: bool) -> str | None:
+    """champion 비교에서 진 쪽 버전. None이면 challenger alias를 그대로 둔다.
+
+    - 새 모델이 이겼으면 직전 champion(이미 서빙하던 모델이라 지금 이미지가 읽을 수 있다)
+    - 새 모델이 졌으면 새 모델. 단 AUC 하한 미만, 피처 열이 다름, 실제 로그 학습이 아님이면 내보내지 않는다
+    - 비교할 champion이 없었으면 진 쪽이 없다
+    """
+    if champion is None:
+        return None
+    if promote:
+        return str(champion.version)
+    if real_data and not schema_changed and metrics["valid_auc"] >= min_auc:
+        return version
+    return None
 
 
 def main() -> None:

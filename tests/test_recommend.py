@@ -12,6 +12,7 @@ try:
     from serving import app as A
     from serving import examples
     from serving import recommend as R
+    from serving.ab import Arm, Config, Router
 except ImportError as exc:
     raise unittest.SkipTest(f"serving 묶음이 없다: {exc}")
 
@@ -93,7 +94,10 @@ class Recommend(unittest.TestCase):
     def setUp(self):
         A.app.state.ready = True
         A.app.state.store = MagicMock()
-        A.app.state.model = MagicMock(version="pctr@3")
+        A.app.state.model = None   # 서버는 app.state.router만 쓴다. 남은 참조가 있으면 바로 실패하게 둔다
+        self.model = MagicMock(version="pctr@3")
+        A.app.state.router = Router(Config("e", "s", (Arm("control", "champion", 100),)),
+                                    {"control": self.model})
         A.app.state.pool = pool()
         A.app.state.lists = R.MemoryLists()
         self.fetched = []
@@ -105,7 +109,7 @@ class Recommend(unittest.TestCase):
                         patch.object(A, "to_matrix", side_effect=lambda ids: ids)]
         for p in self.patches:
             p.start()
-        A.app.state.model.predict.side_effect = scores_by_id
+        self.model.predict.side_effect = scores_by_id
 
     def tearDown(self):
         for p in self.patches:
@@ -118,7 +122,7 @@ class Recommend(unittest.TestCase):
         first = self.call(category="정치")
         self.assertEqual([i.position for i in first.items], list(range(1, 21)))
         self.assertEqual(first.items[0].article_id, ARTICLES[29]["article_id"])   # 점수 0.29가 1등
-        self.assertEqual(first.model_version, "pctr@3")
+        self.assertEqual((first.model_version, first.ab_arm), ("pctr@3", "control"))
         second = self.call(category="정치", cursor=first.next_cursor)
         self.assertEqual([i.position for i in second.items], list(range(21, 31)))
         self.assertIsNone(second.next_cursor)
@@ -126,6 +130,19 @@ class Recommend(unittest.TestCase):
         self.assertEqual(len(set(ids)), 30)
         self.assertEqual(len(self.fetched), 1)          # 다음 페이지는 점수를 다시 매기지 않는다
         self.assertEqual(self.fetched[0][2].tzinfo, timezone.utc)
+
+    def test_arm_model_scores_and_next_page_keeps_first_arm(self):
+        """독자의 arm 모델로 점수를 내고, 다음 페이지는 그사이 비율이 바뀌어도 첫 조회의 arm·모델을 쓴다."""
+        other = MagicMock(version="pctr@2")
+        other.predict.side_effect = self.model.predict.side_effect
+        treatment = Router(Config("e", "s", (Arm("treatment", "challenger", 100),)), {"treatment": other})
+        A.app.state.router = treatment
+        first = self.call(category="정치")
+        self.assertEqual((first.ab_arm, first.model_version), ("treatment", "pctr@2"))
+        A.app.state.router = Router(Config("e", "s", (Arm("control", "champion", 100),)),
+                                    {"control": self.model})
+        second = self.call(category="정치", cursor=first.next_cursor)
+        self.assertEqual((second.ab_arm, second.model_version), ("treatment", "pctr@2"))
 
     def test_score_does_not_depend_on_candidate_order(self):
         """후보 순서가 바뀌어도 같은 기사는 같은 점수다. position 피처는 모두 SCORE_POSITION이다."""
@@ -135,7 +152,7 @@ class Recommend(unittest.TestCase):
             sent.append((list(candidates), positions))
             return list(zip(candidates, positions))
         # 진짜 모델처럼 position이 점수에 들어간다: 0.01 + 기사 번호/100 - position/100000
-        A.app.state.model.predict.side_effect = lambda rows: np.array(
+        self.model.predict.side_effect = lambda rows: np.array(
             [0.01 + int(a[5:], 16) / 100 - p / 100000 for a, p in rows])
         # CandidatePool.load()가 다시 정렬하므로 pick()이 기준 순서와 역순을 직접 돌려주게 한다
         base = [a["article_id"] for a in ARTICLES[:30]]
@@ -186,7 +203,7 @@ class Recommend(unittest.TestCase):
                 self.assertEqual(json.loads(response.body)["field"], "body.cursor")
 
     def test_failures_are_fixed_503(self):
-        A.app.state.model.predict.side_effect = lambda ids: np.full(len(ids), np.nan)
+        self.model.predict.side_effect = lambda ids: np.full(len(ids), np.nan)
         with self.assertLogs("uvicorn.error", "ERROR"), self.assertRaises(HTTPException) as caught:
             self.call()
         self.assertEqual((caught.exception.status_code, caught.exception.detail), (503, "inference failed"))

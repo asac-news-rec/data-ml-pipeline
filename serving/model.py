@@ -18,8 +18,9 @@ def read_gcs(uri: str) -> tuple[str, int]:
 
 
 class Model:
-    def __init__(self) -> None:
-        self.uri = os.environ.get("MODEL_URI", "").strip()
+    def __init__(self, uri: str | None = None) -> None:
+        # uri를 주면(A/B arm마다 다른 alias) 환경 변수 MODEL_URI 대신 쓴다. serving/ab.py load_router가 준다.
+        self.uri = (os.environ.get("MODEL_URI", "") if uri is None else uri).strip()
         self.source = os.environ.get("MODEL_PATH", "models/lgbm.txt").strip()
         self.model = None
         self.version = "unknown"

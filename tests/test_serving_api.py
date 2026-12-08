@@ -11,6 +11,7 @@ try:
     from pydantic import ValidationError
     from serving import app as A
     from serving import examples
+    from serving.ab import Arm, Config, Router
 except ImportError as exc:
     raise unittest.SkipTest(f"serving 묶음이 없다: {exc}")
 
@@ -27,7 +28,10 @@ class RankApi(unittest.TestCase):
     def setUp(self):
         A.app.state.ready = True
         A.app.state.store = MagicMock()
-        A.app.state.model = MagicMock(version="v")
+        A.app.state.model = None   # 서버는 app.state.router만 쓴다. 남은 참조가 있으면 바로 실패하게 둔다
+        self.model = MagicMock(version="v")
+        A.app.state.router = Router(Config("e", "s", (Arm("control", "champion", 100),)),
+                                    {"control": self.model})
 
     def test_duplicate_and_top_k_rejected(self):
         for changes in ({"candidates": [IDS[0], IDS[0]]}, {"top_k": 0}, {"candidates": []}):
@@ -58,7 +62,7 @@ class RankApi(unittest.TestCase):
 
     def test_rank_order_and_defaulted(self):
         online = pd.DataFrame({"u_emb": [None] * 3, "a_emb": [[0.0] * 768, [0.0] * 768, None]})
-        A.app.state.model.predict.return_value = np.array([0.1, 0.3, 0.2])
+        self.model.predict.return_value = np.array([0.1, 0.3, 0.2])
         with patch.object(A, "fetch_online", return_value=online), patch.object(A, "to_matrix"):
             out = A.rank(request(candidates=IDS + ["wrong"]))
         self.assertEqual([i.article_id for i in out.ranked], [IDS[1], IDS[2], IDS[0]])
@@ -69,7 +73,7 @@ class RankApi(unittest.TestCase):
         bad = ([0.1, float("nan"), 0.2], [0.1, float("inf"), 0.2], [0.1, 1.2, 0.2], [-0.1, 0.1, 0.2],
                [0.1, 0.2], [0.1, 0.2, 0.3, 0.4], [[0.1], [0.2], [0.3]], None)
         for scores in bad:
-            A.app.state.model.predict.return_value = scores if scores is None else np.array(scores)
+            self.model.predict.return_value = scores if scores is None else np.array(scores)
             with self.subTest(scores=scores), patch.object(A, "fetch_online"), patch.object(A, "to_matrix"), \
                     self.assertLogs("uvicorn.error", "ERROR"), self.assertRaises(HTTPException) as caught:
                 A.rank(request())
@@ -77,7 +81,7 @@ class RankApi(unittest.TestCase):
 
     def test_boundary_scores_are_allowed(self):
         online = pd.DataFrame({"u_emb": [None] * 3, "a_emb": [None] * 3})
-        A.app.state.model.predict.return_value = np.array([0.0, 1.0, 0.5])
+        self.model.predict.return_value = np.array([0.0, 1.0, 0.5])
         with patch.object(A, "fetch_online", return_value=online), patch.object(A, "to_matrix"):
             self.assertEqual([i.pctr for i in A.rank(request()).ranked], [1.0, 0.5, 0.0])
 

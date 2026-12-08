@@ -63,12 +63,25 @@ docker build -f serving/Dockerfile -t <registry>/inference-server:<커밋 SHA 7�
 uv run --frozen --extra serving python -c "import json; from serving.app import app; print(json.dumps(app.openapi(), ensure_ascii=False, indent=2))" > serving/openapi.json
 ```
 
+## A/B 테스트
+
+`serving/ab.yaml`이 arm(이름, MLflow alias, 비율)을 정한다. 지금은 `control`(champion) 50 / `treatment`(challenger) 50이다.
+
+- 독자는 `sha256(salt:reader_id) % 100` 버킷으로 arm에 고정된다. 같은 독자는 서버가 여러 대여도, 재시작해도 같은 arm이다.
+- arm 모델은 `MODEL_URI`(`models:/pctr@champion`)의 등록 이름에 arm의 alias를 붙여 읽는다(`models:/pctr@challenger`).
+- 첫 arm(control) 모델을 못 읽으면 서버는 뜨지 않는다. 다른 arm은 alias가 MLflow에 없거나 피처 열이 달라 못 읽으면 첫 arm 모델로 점수를 낸다(경고 로그). MLflow 장애는 시작을 멈춘다.
+- 응답 `ab_arm`은 독자의 arm, `model_version`은 실제로 점수를 낸 모델이다. 모델별 CTR은 반환 기록의 `model_version`으로 집계한다.
+- 비율을 환경 변수로 두지 않는다. 부하 시험이든 운영이든 같은 비율로 나뉘게 하려는 것이다(12/5 멘토링). 비율을 바꾸면 이미지를 다시 배포한다.
+- `salt`를 바꾸면 독자가 다시 섞인다. 새 실험을 시작할 때만 `experiment`와 같이 바꾼다.
+- `MODEL_URI` 없이 GCS·로컬 파일 모델로 띄우면 모든 arm이 그 모델 하나를 쓴다.
+- challenger alias는 `training/train_lgbm.py`가 붙인다(매일 비교에서 진 쪽). `train_pctr`는 champion·challenger 중 하나라도 바뀌면 추론 서버를 재시작한다.
+
 ## 확인
 
 ```bash
 curl localhost:8080/healthz
 curl localhost:8080/readyz
-curl localhost:8080/v1/model
+curl localhost:8080/v1/model   # arm별 모델 버전과 비율
 curl -X POST localhost:8080/v1/recommend -H 'content-type: application/json' -d '{
   "reader_id": "<reader_id>", "category": "사회", "size": 20
 }'
