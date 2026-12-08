@@ -16,7 +16,6 @@ from feast import FeatureStore
 from pydantic import BaseModel, Field, field_validator
 
 from . import examples
-from .logging_json import configure_logging
 from .features import ARTICLE_ID, fetch_online, missing_flags, to_matrix
 from .model import Model, check_scores
 from .recommend import (CandidatePool, CursorError, decode_cursor, load_ranking, make_lists, page,
@@ -27,8 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # 후보 순서(최신순)가 점수에 섞이지 않고, 점수는 "1번 자리에 보였을 때의 클릭 확률"로 읽는다.
 SCORE_POSITION = 1
 logger = logging.getLogger("uvicorn.error")
-# uvicorn CLI가 붙인 평문 handler를 한 줄 JSON stdout handler로 바꾼다(serving/logging_json.py).
-configure_logging()
+# 로그 형식은 import 때 바꾸지 않는다. 서버 시작 명령의 --log-config serving/log_config.json이 정한다(serving/Dockerfile).
 Reason = Literal["READER_FEATURES_NOT_FOUND", "ARTICLE_FEATURES_NOT_FOUND", "UNKNOWN_ARTICLE"]
 
 

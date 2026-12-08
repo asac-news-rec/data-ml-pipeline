@@ -27,6 +27,8 @@ uv run --frozen --extra serving uvicorn serving.app:app --host 0.0.0.0 --port 80
 ```
 
 로그는 한 줄 JSON으로 stdout에 쓴다(`serving/logging_json.py`, key `time`·`severity`·`message`·`logger`·`service`, 예외는 `stack_trace`). uvicorn access·error 로그도 같은 형식이다.
+이 형식은 `--log-config serving/log_config.json`이 정한다(`serving/Dockerfile` CMD). 위 로컬 명령처럼 이 옵션 없이 띄우면 uvicorn 기본 평문 로그가 나온다. `serving.app`은 import해도 로깅 설정을 바꾸지 않는다.
+`serving/log_config.json`은 `feast`·`mlflow`·`google` 로거를 WARNING으로 올린다. feast registry는 캐시가 만료될 때마다 `Registry cache expired, so refreshing` INFO를 남기고, mlflow는 모델 다운로드, google-auth는 인증 갱신 때 INFO를 남긴다. `--no-access-log`를 붙이면 uvicorn이 이 설정을 적용한 뒤 access 로그를 끈다.
 
 `GCP_PROJECT_ID`·`FEAST_BQ_TEMP_DATASET`은 `feature_store.gcp.yaml`의 offline store 설정이 읽는다. 서빙은 offline store를 쓰지 않지만 값이 없으면 설정을 읽지 못한다.
 

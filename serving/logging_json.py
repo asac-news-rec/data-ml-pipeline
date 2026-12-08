@@ -10,15 +10,16 @@ key 이름은 Cloud Logging 수집기(GKE)가 읽는 이름을 쓴다.
 
 backend(asac-news-rec/backend app/observability.py)의 severity·time·service·request_id·method·path·status_code와
 key 이름을 맞춘다.
+
+이 모듈은 import해도 로깅 설정을 바꾸지 않는다. 서버는 uvicorn --log-config serving/log_config.json으로
+이 formatter를 root handler에 붙인다(serving/Dockerfile CMD). uvicorn은 이 dictConfig를 앱 import 전에 적용하고,
+그 뒤에 --log-level·--no-access-log를 적용하므로 두 옵션이 그대로 동작한다.
 """
 import json
 import logging
-import sys
 from datetime import datetime, timezone
 
 SERVICE = "inference"
-# uvicorn CLI가 서버를 띄우기 전에 붙인 handler를 갈아 끼울 로거
-UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
 # logging.LogRecord가 원래 가진 속성. 이 밖의 속성(extra=...)만 JSON field로 옮긴다.
 # color_message는 uvicorn이 터미널 색 코드를 넣어 붙이는 extra라 뺀다.
 _RECORD_ATTRS = set(vars(logging.makeLogRecord({}))) | {"message", "asctime", "taskName", "color_message"}
@@ -51,19 +52,3 @@ class JsonFormatter(logging.Formatter):
         if record.stack_info:
             entry["stack_info"] = self.formatStack(record.stack_info)
         return json.dumps(entry, ensure_ascii=False, default=str, separators=(",", ":"))
-
-
-def configure_logging(level: int = logging.INFO, stream=None) -> logging.Handler:
-    """root와 uvicorn 로거를 JSON stdout handler 하나로 바꾼다. 여러 번 불러도 handler가 늘지 않는다."""
-    handler = logging.StreamHandler(stream or sys.stdout)
-    handler.setFormatter(JsonFormatter())
-    root = logging.getLogger()
-    root.handlers = [handler]
-    root.setLevel(level)
-    for name in UVICORN_LOGGERS:
-        logger = logging.getLogger(name)
-        # uvicorn LOGGING_CONFIG는 uvicorn·uvicorn.access에 handler를 달고 propagate=False로 둔다.
-        # handler를 비우고 root로 올려 보내 한 handler만 쓰게 한다.
-        logger.handlers = []
-        logger.propagate = True
-    return handler

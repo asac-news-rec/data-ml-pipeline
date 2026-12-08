@@ -1,12 +1,15 @@
 """추론 서버 JSON 로그: 한 줄인지, Cloud Logging key(time·severity·message)와 traceback이 들어가는지."""
+import contextlib
 import io
 import json
 import logging
-import logging.config
+import subprocess
+import sys
 import unittest
 from datetime import datetime
+from pathlib import Path
 
-from serving.logging_json import UVICORN_LOGGERS, JsonFormatter, configure_logging
+from serving.logging_json import JsonFormatter
 
 
 def make_record(name="serving", level=logging.INFO, msg="안녕", args=(), exc_info=None, **extra):
@@ -59,40 +62,87 @@ class Formatter(unittest.TestCase):
         self.assertNotIn("color_message", entry)
 
 
-class Configure(unittest.TestCase):
+LOG_CONFIG = Path(__file__).resolve().parents[1] / "serving" / "log_config.json"
+SAVED_LOGGERS = ("", "uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi", "feast", "mlflow", "google")
+
+
+class LogConfig(unittest.TestCase):
+    """serving/Dockerfile CMD처럼 uvicorn --log-config serving/log_config.json으로 띄운 경우."""
+
     def setUp(self):
+        try:
+            from uvicorn.config import Config
+        except ImportError:
+            self.skipTest("uvicorn이 없다")
+        self.Config = Config
         self.saved = {name: (logging.getLogger(name).handlers[:], logging.getLogger(name).propagate,
-                             logging.getLogger(name).level) for name in ("", *UVICORN_LOGGERS)}
+                             logging.getLogger(name).level) for name in SAVED_LOGGERS}
 
     def tearDown(self):
         for name, (handlers, propagate, level) in self.saved.items():
             logger = logging.getLogger(name)
             logger.handlers, logger.propagate, logger.level = handlers, propagate, level
 
-    def test_replaces_uvicorn_handlers(self):
-        try:
-            from uvicorn.config import LOGGING_CONFIG
-        except ImportError:
-            self.skipTest("uvicorn이 없다")
-        # uvicorn CLI가 서버를 띄우기 전에 하는 설정과 같다
-        logging.config.dictConfig(LOGGING_CONFIG)
+    def start(self, **options) -> io.StringIO:
+        """uvicorn CLI가 하는 대로 Config를 만든다. Config.__init__이 log_config dictConfig → --no-access-log 순서로 적용한다."""
         stream = io.StringIO()
-        configure_logging(stream=stream)
-        configure_logging(stream=stream)  # 두 번 불러도 한 줄씩만 쓴다
+        with contextlib.redirect_stdout(stream):  # handler의 ext://sys.stdout이 이 stream이 된다
+            self.Config("serving.app:app", log_config=str(LOG_CONFIG), **options)
+        return stream
+
+    def test_uvicorn_logs_are_json_lines(self):
+        stream = self.start()
         logging.getLogger("uvicorn.error").info("Started server process [%d]", 1)
         logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', "c", "GET", "/healthz", "1.1", 200)
         try:
             raise RuntimeError("boom")
         except RuntimeError:
             logging.getLogger("uvicorn.error").exception("추론 서버 준비 실패")
-        lines = stream.getvalue().splitlines()
-        self.assertEqual(len(lines), 3)
-        entries = [json.loads(line) for line in lines]
+        entries = [json.loads(line) for line in stream.getvalue().splitlines()]
         self.assertEqual([e["logger"] for e in entries], ["uvicorn.error", "uvicorn.access", "uvicorn.error"])
         self.assertEqual(entries[1]["path"], "/healthz")
         self.assertIn("RuntimeError: boom", entries[2]["stack_trace"])
         self.assertEqual(len(logging.getLogger().handlers), 1)
         self.assertFalse(logging.getLogger("uvicorn.access").handlers)
+
+    def test_no_access_log_is_kept(self):
+        # --no-access-log: uvicorn이 dictConfig 뒤에 uvicorn.access handler를 비우고 propagate=False로 둔다
+        stream = self.start(access_log=False)
+        logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', "c", "GET", "/healthz", "1.1", 200)
+        self.assertEqual(stream.getvalue(), "")
+        logging.getLogger("uvicorn.error").info("Started server process [%d]", 1)
+        self.assertEqual(len(stream.getvalue().splitlines()), 1)
+
+    def test_noisy_library_info_is_dropped(self):
+        stream = self.start()
+        for name in ("feast.infra.registry.registry", "mlflow.store.artifact.artifact_repo", "google.auth.transport.requests"):
+            logging.getLogger(name).info("Registry cache expired, so refreshing")
+        self.assertEqual(stream.getvalue(), "")
+        logging.getLogger("feast.infra.registry.registry").warning("registry 읽기 실패")
+        self.assertEqual(json.loads(stream.getvalue())["severity"], "WARNING")
+
+
+class ImportHasNoSideEffect(unittest.TestCase):
+    def test_import_app_keeps_root_logging(self):
+        try:
+            import fastapi, feast  # noqa: F401
+        except ImportError:
+            self.skipTest("serving 의존성이 없다")
+        # 이미 import된 모듈의 영향을 받지 않게 새 프로세스에서 import 전후 root 설정을 비교한다
+        code = (
+            "import logging, sys\n"
+            "logging.basicConfig(level=logging.ERROR, stream=sys.stderr)\n"
+            "root = logging.getLogger()\n"
+            "before = (root.level, list(root.handlers))\n"
+            "access = logging.getLogger('uvicorn.access')\n"
+            "access.propagate = False\n"
+            "import serving.app\n"
+            "assert (root.level, list(root.handlers)) == before, (before, root.level, root.handlers)\n"
+            "assert access.propagate is False and not access.handlers\n"
+        )
+        result = subprocess.run([sys.executable, "-c", code], cwd=LOG_CONFIG.parents[1],
+                                capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
 
 
 if __name__ == "__main__":
