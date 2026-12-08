@@ -4,12 +4,14 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
 from airflow.sdk import DAG
+from airflow.exceptions import TaskDeferred
+from airflow.serialization.serialized_objects import DagSerialization
 from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
-from croniter import croniter
 from jinja2 import UndefinedError
 import pendulum
 
@@ -21,7 +23,7 @@ VARIABLES = {"news_collector_postgres_image": "example/collector:test", "generat
 def load() -> tuple[DAG, KubernetesPodOperator, dict]:
     dag = runpy.run_path(str(DAG_PATH))["dag"]
     task = dag.get_task("collect_and_store")
-    context = {"dag": dag, "run_id": "manual__same-run", "var": {"value": VARIABLES}}
+    context = {"dag": dag, "run_id": "manual__same-run", "var": {"value": VARIABLES}, "dag_run": SimpleNamespace(start_date=pendulum.datetime(2026, 12, 8, 10, tz="Asia/Seoul"))}
     task.render_template_fields(context)
     return dag, task, context
 
@@ -33,8 +35,10 @@ class DagTests(unittest.TestCase):
         self.assertTrue(dag.is_paused_upon_creation)
         self.assertEqual(dag.max_active_runs, 1)
         self.assertFalse(dag.catchup)
-        schedule = croniter(dag.schedule, pendulum.datetime(2026, 12, 7, 10, tz="Asia/Seoul"))
-        self.assertEqual([schedule.get_next(pendulum.DateTime).strftime("%H:%M") for _ in range(5)], ["10:03", "10:17", "10:34", "10:52", "11:03"])
+        self.assertEqual(dag.schedule, "@continuous")
+        self.assertEqual(type(dag.timetable).__name__, "ContinuousTimetable")
+        self.assertEqual(task.upstream_task_ids, {"wait_for_collection"})
+        self.assertEqual(dag.get_task("wait_for_collection").upstream_task_ids, {"plan_collection_time"})
         self.assertEqual(task.op_kwargs["run_id"], "collect_naver_news_postgres:manual__same-run")
 
     def test_serialized_task_builds_pod_without_any_pvc(self) -> None:
@@ -94,6 +98,68 @@ class DagTests(unittest.TestCase):
                 self.assertEqual(task.image, variables["news_collector_postgres_image"])
                 self.assertEqual(command[command.index("--text-model") + 1], variables["generator_text_model"])
                 self.assertEqual(command[command.index("--temperature") + 1], temperature)
+
+
+    def test_random_wait_is_at_least_thirty_minutes_and_stable_on_retry(self) -> None:
+        dag, _, context = load()
+        task = dag.get_task("plan_collection_time")
+        task.render_template_fields(context)
+        start = context["dag_run"].start_date
+        targets = set()
+        for i in range(20):
+            arguments = {**task.op_kwargs, "run_id": f"test-run-{i}"}
+            target = task.python_callable(**arguments)
+            self.assertEqual(target, task.python_callable(**arguments))
+            seconds = (pendulum.parse(target) - start).total_seconds()
+            self.assertGreaterEqual(seconds, 30 * 60)
+            self.assertLessEqual(seconds, 45 * 60)
+            targets.add(target)
+        self.assertGreater(len(targets), 1)
+        for low, high in (("29", "45"), ("40", "30"), ("bad", "45")):
+            with self.subTest(low=low, high=high), self.assertRaises(ValueError):
+                task.python_callable(**{**task.op_kwargs, "minimum_minutes": low, "maximum_minutes": high})
+
+    def test_wait_defers_without_creating_collector_pod(self) -> None:
+        dag, _, context = load()
+        context["dag_run"].start_date = pendulum.now("UTC")
+        plan = dag.get_task("plan_collection_time")
+        plan.render_template_fields(context)
+        target = plan.python_callable(**plan.op_kwargs)
+        ti = SimpleNamespace(xcom_pull=lambda **kwargs: target)
+        wait = dag.get_task("wait_for_collection")
+        wait.render_template_fields({**context, "ti": ti, "task_instance": ti})
+        self.assertEqual(wait.target_time, target)
+        with patch.object(KubernetesPodOperator, "execute") as create_pod:
+            with self.assertRaises(TaskDeferred) as deferred:
+                wait.execute(context={})
+        create_pod.assert_not_called()
+        self.assertEqual(type(deferred.exception.trigger).__name__, "DateTimeTrigger")
+
+    def test_serialization_preserves_schedule_and_wait_graph(self) -> None:
+        dag, _, _ = load()
+        restored = DagSerialization.deserialize_dag(DagSerialization.serialize_dag(dag))
+        self.assertEqual(type(restored.timetable).__name__, "ContinuousTimetable")
+        self.assertEqual(restored.max_active_runs, 1)
+        self.assertEqual(restored.get_task("collect_and_store").upstream_task_ids, {"wait_for_collection"})
+
+    def test_collection_controls_reach_cli_without_image_rebuild(self) -> None:
+        variables = {**VARIABLES,
+            "news_collector_max_articles": "180", "news_collector_time_budget_seconds": "900",
+            "news_collector_max_attempts": "2", "news_collector_discard_previous_unfinished": "false",
+            "news_collector_min_delay_seconds": "3", "news_collector_max_delay_seconds": "6",
+            "news_collector_completed_retention_days": "10",
+        }
+        dag = runpy.run_path(str(DAG_PATH))["dag"]
+        task = dag.get_task("collect_and_store")
+        task.render_template_fields({"dag": dag, "run_id": "test", "var": {"value": variables}})
+        with patch("subprocess.run") as run:
+            task.python_callable(**task.op_kwargs)
+        command = run.call_args.args[0]
+        expected = {"--max-articles": "180", "--time-budget-seconds": "900", "--max-attempts": "2",
+                    "--discard-previous-unfinished": "false", "--min-delay": "3", "--max-delay": "6",
+                    "--completed-retention-days": "10"}
+        for flag, value in expected.items():
+            self.assertEqual(command[command.index(flag) + 1], value)
 
 
 if __name__ == "__main__":
