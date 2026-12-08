@@ -26,6 +26,8 @@ MODEL_URI=models:/pctr@champion \
 uv run --frozen --extra serving uvicorn serving.app:app --host 0.0.0.0 --port 8080
 ```
 
+로그는 한 줄 JSON으로 stdout에 쓴다(`serving/logging_json.py`, key `time`·`severity`·`message`·`logger`·`service`, 예외는 `stack_trace`). uvicorn access·error 로그도 같은 형식이다.
+
 `GCP_PROJECT_ID`·`FEAST_BQ_TEMP_DATASET`은 `feature_store.gcp.yaml`의 offline store 설정이 읽는다. 서빙은 offline store를 쓰지 않지만 값이 없으면 설정을 읽지 못한다.
 
 MLflow 서버가 아직 없으면 `MLFLOW_TRACKING_URI`·`MODEL_URI` 대신 GCS 파일을 읽는다(임시):
