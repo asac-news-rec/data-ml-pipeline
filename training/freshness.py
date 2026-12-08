@@ -13,7 +13,8 @@ AUC 절대값이 흔들리므로, 같은 행끼리 비교한 delta_auc를 기준
 fresh 후보는 --versions와 상관없이 등록된 전체 버전 중 학습 valid AUC >= --min-auc인 버전이다
 (training/train_lgbm.py should_promote가 champion으로 고를 수 있는 버전). --versions는 표에 낼 버전만 정한다.
 
---eval-set 캐시 옆에 생성 조건(<eval-set>.meta.json)을 남기고, 다시 쓸 때 지금 조건과 다르면 멈춘다.
+--eval-set 캐시는 생성 조건을 parquet schema metadata에 함께 넣어 한 파일로 원자적으로 저장하고,
+다시 쓸 때 지금 조건과 다르면 멈춘다. --eval-set을 쓰면 --start·--end가 필요하다.
 
 실행 (MLflow는 bastion 포트포워딩 등으로 열어 둔다):
   GCP_PROJECT_ID=final-project-513508 FEAST_REGISTRY_PATH=gs://.../feast/registry.pb \\
@@ -124,6 +125,17 @@ def passes_min_auc(m: dict, min_auc: float) -> bool:
 def fresh_candidates(models: list[dict], min_auc: float) -> list[dict]:
     """fresh(그때 최신) 비교 기준 후보. 품질 하한을 넘어 champion이 될 수 있던 버전만 남긴다."""
     return [m for m in models if passes_min_auc(m, min_auc)]
+
+
+def reachable_candidates(candidates: list[dict], start, stop) -> list[dict]:
+    """served [start, stop)에서 fresh가 될 수 있는 후보만 남긴다. 나머지는 내려받거나 predict할 필요가 없다.
+
+    start 시점에 이미 있던 후보 중 가장 최근 1개와, start < created < stop인 후보다.
+    """
+    start, stop = pd.Timestamp(start), pd.Timestamp(stop)
+    order = sorted(candidates, key=lambda m: (m["created"], m["version"]))
+    before = [m for m in order if m["created"] <= start]
+    return before[-1:] + [m for m in order if start < m["created"] < stop]
 
 
 def fresh_predictions(when: pd.Series, models: list[dict], preds: dict[int, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
@@ -257,24 +269,82 @@ def eval_meta(start: datetime, end: datetime, wait_hours: int, include_simulator
             "clean_dataset": dataset}
 
 
-def meta_path(eval_set: Path) -> Path:
+META_KEY = b"freshness_eval_meta"
+
+
+def legacy_meta_path(eval_set: Path) -> Path:
+    """예전(a365a26) 방식의 옆 메타 파일. 지금은 parquet 안에 넣고, 이 파일은 --migrate-eval-meta로만 읽는다."""
     return eval_set.with_name(eval_set.name + ".meta.json")
 
 
+def read_eval_meta(eval_set: Path) -> dict | None:
+    """parquet schema metadata에 든 생성 조건. 없으면 None. 데이터는 읽지 않는다."""
+    import pyarrow.parquet as pq
+
+    raw = (pq.read_schema(eval_set).metadata or {}).get(META_KEY)
+    return json.loads(raw) if raw else None
+
+
+def write_eval_set(df: pd.DataFrame, eval_set: Path, meta: dict) -> None:
+    """생성 조건을 schema metadata로 넣은 parquet 한 파일을 임시 파일에 쓰고 os.replace로 바꾼다.
+
+    중간에 끊기면 예전 파일(예전 데이터 + 예전 조건)이 그대로 남아, 새 데이터와 예전 조건이 섞이지 않는다.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = pa.Table.from_pandas(df, preserve_index=False)
+    table = table.replace_schema_metadata((table.schema.metadata or {}) | {
+        META_KEY: json.dumps(meta | {"rows": len(df)}, ensure_ascii=False).encode()})
+    eval_set.parent.mkdir(parents=True, exist_ok=True)
+    tmp = eval_set.with_name(f".{eval_set.name}.{os.getpid()}.tmp")
+    try:
+        pq.write_table(table, tmp)
+        os.replace(tmp, eval_set)
+    finally:
+        tmp.unlink(missing_ok=True)
+    legacy_meta_path(eval_set).unlink(missing_ok=True)
+
+
 def check_eval_meta(eval_set: Path, want: dict) -> None:
-    """캐시 옆 메타 파일의 생성 조건이 want와 다르거나 메타가 없으면 멈춘다."""
-    path = meta_path(eval_set)
-    hint = "조건을 맞추거나 --rebuild-eval-set으로 다시 만든다"
-    if not path.exists():
-        raise SystemExit(f"{eval_set}의 생성 조건 파일({path.name})이 없다. {hint}")
-    have = json.loads(path.read_text())
+    """parquet 안 생성 조건이 want와 다르거나 없으면 멈춘다."""
+    hint = "조건(--start·--end·--label-wait-hours·--include-simulator·CLEAN_BQ_DATASET)을 맞추거나 --rebuild-eval-set으로 다시 만든다"
+    have = read_eval_meta(eval_set)
+    if have is None:
+        legacy = legacy_meta_path(eval_set)
+        extra = (f" 예전 방식 메타({legacy.name})가 있으면 --migrate-eval-meta로 한 번 옮긴다." if legacy.exists() else "")
+        raise SystemExit(f"{eval_set} 안에 생성 조건이 없다. {hint}.{extra}")
     diff = [f"{k}: 캐시 {have.get(k)!r} ≠ 지금 {v!r}" for k, v in want.items() if have.get(k) != v]
     if diff:
         raise SystemExit(f"{eval_set}의 생성 조건이 지금 실행과 다르다. {hint}\n  " + "\n  ".join(diff))
 
 
+def migrate_legacy_meta(eval_set: Path) -> None:
+    """옆 .meta.json(예전 방식)을 parquet 안으로 옮긴다. 행 수·served 범위·가상 독자 행이 메타와 맞을 때만 옮긴다."""
+    legacy = legacy_meta_path(eval_set)
+    if not legacy.exists():
+        raise SystemExit(f"{legacy}가 없다")
+    meta = json.loads(legacy.read_text())
+    rows = meta.pop("rows", None)
+    df = pd.read_parquet(eval_set)
+    when = pd.to_datetime(df["event_timestamp"], utc=True)
+    start = pd.Timestamp(meta["start"])
+    stop = pd.Timestamp(meta["end"]) - pd.Timedelta(hours=meta["label_wait_hours"])
+    problems = []
+    if rows != len(df):
+        problems.append(f"행 수 {len(df):,} ≠ 메타 {rows}")
+    if len(df) and not (when.min() >= start and when.max() < stop):
+        problems.append(f"served {when.min()} ~ {when.max()}가 [{start}, {stop}) 밖이다")
+    if not meta["include_simulator"] and df["simulated"].astype(bool).any():
+        problems.append("include_simulator=false인데 가상 독자 행이 있다")
+    if problems:
+        raise SystemExit(f"{legacy}가 {eval_set}와 맞지 않아 옮기지 않는다: " + "; ".join(problems))
+    write_eval_set(df, eval_set, meta)
+    print(f"생성 조건을 {eval_set} 안으로 옮기고 {legacy.name}를 지웠다")
+
+
 def load_or_build_eval_set(eval_set: Path | None, want: dict, rebuild: bool, build) -> pd.DataFrame:
-    """eval_set이 있고 조건이 같으면 다시 쓰고, 없거나 rebuild면 build()로 만들어 메타와 함께 저장한다."""
+    """eval_set이 있고 조건이 같으면 다시 쓰고, 없거나 rebuild면 build()로 만들어 조건과 함께 저장한다."""
     if eval_set and eval_set.exists() and not rebuild:
         check_eval_meta(eval_set, want)
         df = pd.read_parquet(eval_set)
@@ -282,11 +352,8 @@ def load_or_build_eval_set(eval_set: Path | None, want: dict, rebuild: bool, bui
         return df
     df = build()
     if eval_set:
-        eval_set.parent.mkdir(parents=True, exist_ok=True)
-        meta_path(eval_set).unlink(missing_ok=True)   # parquet 쓰기가 중간에 실패하면 메타 없는 파일로 남게 한다
-        df.to_parquet(eval_set, index=False)
-        meta_path(eval_set).write_text(json.dumps(want | {"rows": len(df)}, ensure_ascii=False, indent=1) + "\n")
-        print(f"평가 데이터 저장: {eval_set} (조건 {meta_path(eval_set).name})")
+        write_eval_set(df, eval_set, want)
+        print(f"평가 데이터 저장: {eval_set} (생성 조건은 parquet schema metadata {META_KEY.decode()})")
     return df
 
 
@@ -317,15 +384,25 @@ def main() -> None:
                         help="가상 독자 로그를 넣을지. 학습(train_include_simulator)과 같게 둔다")
     parser.add_argument("--real-only", action="store_true", help="평가 데이터에서 simulated 행을 뺀다")
     parser.add_argument("--eval-set", type=Path,
-                        help="평가 데이터 parquet. 있고 생성 조건(<파일>.meta.json)이 같으면 다시 쓰고, 없으면 만들어 저장한다")
+                        help="평가 데이터 parquet. 있고 안에 든 생성 조건이 같으면 다시 쓰고, 없으면 만들어 저장한다. "
+                        "--start·--end가 필요하다")
     parser.add_argument("--rebuild-eval-set", action="store_true",
                         help="--eval-set 파일이 있어도 다시 만들어 덮어쓴다(생성 조건이 다를 때)")
+    parser.add_argument("--migrate-eval-meta", action="store_true",
+                        help="예전 방식 <eval-set>.meta.json을 parquet 안으로 한 번 옮긴다(행 수·served 범위가 맞을 때만)")
     parser.add_argument("--min-clicks", type=int, default=20, help="칸마다 AUC를 잴 최소 클릭·미클릭 수")
     parser.add_argument("--min-auc", type=float, default=0.55,
                         help="품질 하한(학습 valid AUC). 미달 버전은 fresh 후보와 요약에서 뺀다. "
                         "training/train_lgbm.py --min-auc와 같다")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "models/freshness")
     args = parser.parse_args()
+    if args.eval_set and not (args.start and args.end):
+        # 기본값(가장 오래된 --versions 버전, 지금)은 실행마다 달라져 캐시 조건이 늘 어긋난다.
+        parser.error("--eval-set을 쓰면 --start와 --end를 둘 다 준다")
+    if args.migrate_eval_meta:
+        if not args.eval_set:
+            parser.error("--migrate-eval-meta에는 --eval-set이 필요하다")
+        migrate_legacy_meta(args.eval_set)
 
     if not os.environ.get("MLFLOW_TRACKING_URI"):
         raise SystemExit("MLFLOW_TRACKING_URI가 없다")
@@ -334,13 +411,15 @@ def main() -> None:
     every = {m["version"]: m for m in load_models(args.model_name, sorted(available))}
     models = [every[v] for v in versions]
     candidates = fresh_candidates(list(every.values()), args.min_auc)
-    used = {m["version"]: m for m in models + candidates}
+    start = args.start or min(m["created"] for m in models).to_pydatetime()
+    end = args.end or datetime.now(timezone.utc)
+    reachable = reachable_candidates(candidates, start, eval_window(start, end, args.label_wait_hours)["stop"])
+    used = {m["version"]: m for m in models + reachable}
     for m in used.values():
         m["booster"] = load_booster(args.model_name, m["version"])
     print("표에 낼 버전:", ", ".join(f"v{v}" for v in versions), "/ fresh 후보(학습 valid AUC >=",
-          f"{args.min_auc}):", ", ".join(f"v{m['version']}" for m in candidates) or "없음")
-    start = args.start or min(m["created"] for m in models).to_pydatetime()
-    end = args.end or datetime.now(timezone.utc)
+          f"{args.min_auc}):", ", ".join(f"v{m['version']}" for m in candidates) or "없음",
+          "/ 평가 구간에서 쓰는 후보:", ", ".join(f"v{m['version']}" for m in reachable) or "없음")
 
     include_simulator = args.include_simulator == "true"
     want = eval_meta(start, end, args.label_wait_hours, include_simulator, clean_dataset())
@@ -350,7 +429,7 @@ def main() -> None:
         df = df[~df["simulated"].astype(bool)].reset_index(drop=True)
         print(f"simulated 행을 뺐다: {len(df):,}행 남음")
 
-    table = freshness_table(df, models, predict_all(df, list(used.values())), args.min_clicks, candidates)
+    table = freshness_table(df, models, predict_all(df, list(used.values())), args.min_clicks, reachable)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     table.to_csv(args.out_dir / "freshness.csv", index=False)
     md = to_markdown(table, models, args.min_auc, candidates)

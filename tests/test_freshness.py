@@ -181,7 +181,7 @@ class FreshCandidates(unittest.TestCase):
 
 
 class EvalSetCache(unittest.TestCase):
-    """--eval-set 캐시는 생성 조건(<파일>.meta.json)이 지금 실행과 같을 때만 다시 쓴다."""
+    """--eval-set 캐시는 parquet 안(schema metadata)의 생성 조건이 지금 실행과 같을 때만 다시 쓴다."""
 
     def setUp(self):
         import tempfile
@@ -198,18 +198,17 @@ class EvalSetCache(unittest.TestCase):
 
     def build(self):
         self.builds += 1
-        return pd.DataFrame({"event_timestamp": [T0], "label": [self.builds]})
+        return pd.DataFrame({"event_timestamp": [T0], "label": [self.builds], "simulated": [False]})
 
     def load(self, want, rebuild=False):
         with mock.patch("builtins.print"):
             return F.load_or_build_eval_set(self.path, want, rebuild, self.build)
 
-    def test_meta_is_utc_and_saved_next_to_parquet(self):
+    def test_meta_is_utc_and_stored_inside_parquet(self):
         self.assertEqual(self.want["start"], "2026-11-30T17:30:00+00:00")
         self.load(self.want)
-        meta = __import__("json").loads(F.meta_path(self.path).read_text())
-        self.assertEqual(F.meta_path(self.path).name, "eval.parquet.meta.json")
-        self.assertEqual(meta, self.want | {"rows": 1})
+        self.assertEqual(F.read_eval_meta(self.path), self.want | {"rows": 1})
+        self.assertEqual(sorted(p.name for p in self.path.parent.iterdir()), ["eval.parquet"])   # 옆 파일·임시 파일 없음
 
     def test_same_conditions_reuse_cache(self):
         self.load(self.want)
@@ -236,6 +235,65 @@ class EvalSetCache(unittest.TestCase):
             self.load(self.want)
         self.assertIn("--rebuild-eval-set", str(ctx.exception))
 
+    def test_interrupted_rebuild_keeps_old_data_with_old_conditions(self):
+        # 다시 만들기가 parquet 쓰기 도중 끊겨도 새 데이터 + 옛 조건 조합이 남지 않는다.
+        import pyarrow.parquet as pq
+
+        self.load(self.want)
+        other = F.eval_meta(self.start, self.end, 3, True, "clean")
+        real_write = pq.write_table
+
+        def write_then_die(table, where, **kw):
+            real_write(table, where, **kw)   # 임시 파일은 다 썼지만 교체 전에 끊긴다
+            raise KeyboardInterrupt
+
+        with mock.patch("pyarrow.parquet.write_table", write_then_die), self.assertRaises(KeyboardInterrupt):
+            self.load(other, rebuild=True)
+        self.assertEqual(self.builds, 2)
+        self.assertEqual(self.load(self.want).label.item(), 1)   # 옛 조건으로는 옛 데이터만 나온다
+        with self.assertRaises(SystemExit):
+            self.load(other)   # 새 조건으로는 통과하지 않는다
+        self.assertEqual(sorted(p.name for p in self.path.parent.iterdir()), ["eval.parquet"])
+
+    def test_interrupted_replace_keeps_old_file(self):
+        self.load(self.want)
+        with mock.patch.object(F.os, "replace", side_effect=OSError("disk")), self.assertRaises(OSError):
+            self.load(F.eval_meta(self.start, self.end, 3, True, "clean"), rebuild=True)
+        self.assertEqual(F.read_eval_meta(self.path), self.want | {"rows": 1})
+        self.assertEqual(self.load(self.want).label.item(), 1)
+
+    def legacy(self, df, meta):
+        df.to_parquet(self.path, index=False)
+        F.legacy_meta_path(self.path).write_text(__import__("json").dumps(meta))
+
+    def test_legacy_side_meta_is_not_trusted(self):
+        # 예전 방식(옆 .meta.json)은 읽지 않는다. 새 parquet + 옛 메타 파일이 남아도 통과하지 않는다.
+        self.legacy(self.build(), self.want | {"rows": 1})
+        with self.assertRaises(SystemExit) as ctx:
+            self.load(self.want)
+        self.assertIn("--migrate-eval-meta", str(ctx.exception))
+
+    def test_migrate_moves_matching_legacy_meta_inside(self):
+        self.legacy(self.build(), self.want | {"rows": 1})
+        with mock.patch("builtins.print"):
+            F.migrate_legacy_meta(self.path)
+        self.assertFalse(F.legacy_meta_path(self.path).exists())
+        self.assertEqual(self.load(self.want).label.item(), 1)
+
+    def test_migrate_refuses_mismatching_legacy_meta(self):
+        bad = {"rows": self.want | {"rows": 2},
+               "range": F.eval_meta(T0 + pd.Timedelta(hours=1), self.end, 3, False, "clean") | {"rows": 1},
+               "simulator": self.want | {"rows": 1}}
+        for key, meta in bad.items():
+            df = self.build()
+            if key == "simulator":
+                df["simulated"] = True
+            with self.subTest(key=key):
+                self.legacy(df, meta)
+                with self.assertRaises(SystemExit):
+                    F.migrate_legacy_meta(self.path)
+                self.assertIsNone(F.read_eval_meta(self.path))
+
     def test_rebuild_overwrites_cache_and_meta(self):
         self.load(self.want)
         other = F.eval_meta(self.start, self.end, 3, True, "clean")
@@ -243,6 +301,42 @@ class EvalSetCache(unittest.TestCase):
         self.assertEqual(self.load(other).label.item(), 2)   # 새 조건으로는 다시 쓴다
         with self.assertRaises(SystemExit):
             self.load(self.want)
+
+
+class EvalSetArgs(unittest.TestCase):
+    def test_eval_set_needs_start_and_end(self):
+        for extra in ([], ["--start", "2026-12-01T00:00+09:00"], ["--end", "2026-12-08T00:00+09:00"]):
+            argv = ["freshness.py", "--eval-set", "x.parquet"] + extra
+            with self.subTest(extra=extra), mock.patch.object(sys, "argv", argv), \
+                    mock.patch("sys.stderr"), self.assertRaises(SystemExit) as ctx:
+                F.main()
+            self.assertEqual(ctx.exception.code, 2)
+
+
+class ReachableCandidates(unittest.TestCase):
+    """평가 구간 [start, stop)에서 fresh가 될 수 없는 후보는 미리 뺀다. 결과는 같다."""
+
+    def models(self):
+        return [{"version": v, "created": T0 + pd.Timedelta(hours=h), "valid_auc": 0.7}
+                for v, h in [(1, -48), (2, -24), (3, 12), (4, 30), (5, 48), (6, 60)]]
+
+    def test_keeps_latest_before_start_and_those_inside(self):
+        got = F.reachable_candidates(self.models(), T0, T0 + pd.Timedelta(hours=48))
+        self.assertEqual([m["version"] for m in got], [2, 3, 4])   # v1은 v2에 가려지고, v5(=stop)·v6은 구간 뒤
+
+    def test_same_table_as_all_candidates(self):
+        rng = np.random.default_rng(2)
+        hours = np.arange(0, 48, 0.25)
+        y = (rng.random(len(hours)) < 0.4).astype(int)
+        df = frame(hours, y)
+        models = self.models()
+        preds = {m["version"]: y + rng.normal(0, 0.5 + 0.1 * m["version"], len(hours)) for m in models}
+        out = [models[2], models[3]]
+        everything = F.freshness_table(df, out, preds, min_clicks=1, candidates=models)
+        reachable = F.reachable_candidates(models, T0, T0 + pd.Timedelta(hours=48))
+        pruned = F.freshness_table(df, out, {m["version"]: preds[m["version"]] for m in out + reachable},
+                                   min_clicks=1, candidates=reachable)
+        pd.testing.assert_frame_equal(everything, pruned)
 
 
 class Metrics(unittest.TestCase):

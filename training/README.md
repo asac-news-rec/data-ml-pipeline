@@ -65,7 +65,9 @@ GCP_PROJECT_ID=final-project-513508 \
     --eval-set models/freshness/eval.parquet --out-dir models/freshness
 ```
 
-- `--eval-set` 파일이 있으면 BigQuery·Feast를 다시 부르지 않는다. 옆 `<파일>.meta.json`에 생성 조건(`--start`·`--end`·`--label-wait-hours`·`--include-simulator`·`CLEAN_BQ_DATASET`)을 남기고, 다시 쓸 때 하나라도 다르거나 메타가 없으면 멈춘다. `--end`를 안 주면 "지금"이라 캐시를 다시 쓰려면 `--start`·`--end`를 메타 값으로 준다. 조건을 바꿀 때는 `--rebuild-eval-set`으로 다시 만든다.
+- `--eval-set` 파일이 있으면 BigQuery·Feast를 다시 부르지 않는다. 생성 조건(`--start`·`--end`·`--label-wait-hours`·`--include-simulator`·`CLEAN_BQ_DATASET`)을 parquet schema metadata에 함께 넣어 한 파일로 쓰고(임시 파일 → `os.replace`), 다시 쓸 때 하나라도 다르거나 조건이 없으면 멈춘다. `--eval-set`을 쓰면 `--start`·`--end`가 필요하다. 조건을 바꿀 때는 `--rebuild-eval-set`으로 다시 만든다.
+- 예전 방식 캐시(옆 `<파일>.meta.json`)는 그대로 읽지 않는다. `--migrate-eval-meta`를 한 번 붙이면 행 수·served 범위·가상 독자 행이 메타와 맞을 때만 조건을 parquet 안으로 옮기고 `.meta.json`을 지운다.
+- fresh 후보 중 평가 구간에서 fresh가 될 수 없는 버전(구간 시작 전 최신 1개보다 오래됐거나 구간 끝 뒤에 만들어진 버전)은 내려받지 않는다.
 - `--real-only`는 가상 독자 행을 뺀다.
 - 결과는 `<out-dir>/freshness.csv`(버전·경과일별 한 행)와 `freshness.md`(표)다. 요약에서는 학습 valid AUC가 `--min-auc`(0.55) 미만인 버전을 뺀다.
 
