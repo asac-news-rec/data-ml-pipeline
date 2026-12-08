@@ -43,9 +43,9 @@ class Render(unittest.TestCase):
         self.assertIn("DATE_ADD(PARSE_DATE('%Y%m%d', @DS_END_DATE), INTERVAL 1 DAY)", sql)
 
     def test_table(self):
-        out = A.table([{"date": date(2026, 12, 8), "model_version": None, "impressions": 1000, "clicks": 3,
+        out = A.table([{"date": date(2026, 12, 8), "segment": "real", "model_version": None, "impressions": 1000, "clicks": 3,
                         "ctr": 0.003, "readers": 2}])
-        self.assertIn("| 2026-12-08 | NULL | 1,000 | 3 | 0.30% | 2 |", out)
+        self.assertIn("| 2026-12-08 | real | NULL | 1,000 | 3 | 0.30% | 2 |", out)
 
 
 class CountIf:
@@ -87,19 +87,22 @@ class Aggregate(unittest.TestCase):
                    ("i3", "r1", "article_open", self.D9, "browser"),   # 다음 날 도착한 클릭도 센다
                    ("i4", "r1", "dwell", self.D8, "browser")]          # article_open이 아니면 클릭이 아니다
         self.assertEqual(run_query(served, actions, []), [
-            (self.D7, "pctr@6", 2, 1, 0.5, 2), (self.D8, None, 1, 0, 0.0, 1), (self.D8, "pctr@7", 2, 1, 0.5, 1)])
+            (self.D7, "real", "pctr@6", 2, 1, 0.5, 2), (self.D8, "real", None, 1, 0, 0.0, 1),
+            (self.D8, "real", "pctr@7", 2, 1, 0.5, 1)])
 
     def test_out_of_range_rows_ignored(self):
         served = [("i1", "r1", "2026-12-06", "pctr@6"), ("i2", "r1", self.D8, "pctr@7")]
         actions = [("i2", "r1", "article_open", "2026-12-10", "browser")]   # action_last_date(12/9) 뒤
-        self.assertEqual(run_query(served, actions, []), [(self.D8, "pctr@7", 1, 0, 0.0, 1)])
+        self.assertEqual(run_query(served, actions, []), [(self.D8, "real", "pctr@7", 1, 0, 0.0, 1)])
 
-    def test_same_exclusions_as_training(self):
+    def test_exclusions_and_collector_segment(self):
+        # 시험 독자·가상 독자는 빼고, 수집기 독자는 collector로 따로 센다
         served = [("i1", "real", self.D8, "pctr@7"), ("i2", "test", self.D8, "pctr@7"),
                   ("i3", "col", self.D8, "pctr@7"), ("i4", "sim", self.D8, "simulator"), ("i5", None, self.D8, "pctr@7")]
         actions = [("i3", "col", "article_open", self.D8, "simulator"), ("i4", "sim", "article_open", self.D8, "simulator"),
                    ("x", None, "article_open", self.D8, "simulator")]
-        self.assertEqual(run_query(served, actions, ["test", None]), [(self.D8, "pctr@7", 2, 0, 0.0, 1)])
+        self.assertEqual(run_query(served, actions, ["test", None]), [
+            (self.D8, "collector", "pctr@7", 1, 1, 1.0, 1), (self.D8, "real", "pctr@7", 2, 0, 0.0, 1)])
 
 
 if __name__ == "__main__":

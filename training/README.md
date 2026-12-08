@@ -117,7 +117,8 @@ GROUP BY 1, 2 ORDER BY 1, 2
 온라인에서 모델 버전별 클릭률을 비교하는 표다. `training/sql/ab_ctr_daily.sql` 하나를 실행한다.
 
 - 노출·클릭·제외 기준은 위 학습 쿼리(`training/build_training_set.py`)와 같다. 노출은 `clean.served` 1행, 클릭은 같은 `impression_id`의 `article_open`이다.
-- 가상 독자(`model_version='simulator'`), `clean.excluded_readers` 독자, 수집기 독자는 항상 뺀다.
+- 가상 독자(`model_version='simulator'`)와 `clean.excluded_readers` 독자는 항상 뺀다.
+- 수집기 독자는 `segment='collector'`, 나머지는 `segment='real'`로 나눠 센다. 수집기 독자는 학습에서는 빼지만 실제 모델이 점수를 매긴 노출을 받으므로, 실제 독자가 적을 때 A/B 동작을 이 segment로 본다.
 - `date`는 `served_date`(KST)다. 클릭은 `--end-date` 다음 날 action까지 본다. 그래서 오늘 행은 클릭이 덜 들어와 CTR이 낮게 나올 수 있다.
 - `model_version`이 NULL인 행은 backend가 `model_version`을 보내지 않은 노출이다.
 
@@ -126,11 +127,11 @@ GCP_PROJECT_ID=final-project-513508 python training/ab_report.py            # �
 GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --dry-run  # 읽을 바이트만 본다
 ```
 
-결과 열은 `date`, `model_version`, `impressions`, `clicks`, `ctr`, `readers`(그 날 노출을 받은 독자 수)다.
+결과 열은 `date`, `segment`, `model_version`, `impressions`, `clicks`, `ctr`, `readers`(그 날 노출을 받은 독자 수)다.
 
 ### A/B arm
 
-추론 서버 응답에는 `ab_arm`이 있다(#85). `clean.served`에는 아직 `ab_arm` 열이 없다. 로그 쪽에서 열이 생기면 `training/sql/ab_ctr_daily.sql`의 SELECT·GROUP BY·ORDER BY에 `s.ab_arm`을 `model_version` 앞에 넣는다.
+추론 서버 응답에는 `ab_arm`이 있다(#85). `clean.served`에는 아직 `ab_arm` 열이 없다. 로그 쪽에서 열이 생기면 `training/sql/ab_ctr_daily.sql`의 SELECT·GROUP BY·ORDER BY에 `s.ab_arm`을 `segment` 뒤, `model_version` 앞에 넣는다.
 
 ### Looker Studio 대시보드
 

@@ -1,7 +1,7 @@
 """[파이프라인 구간: 학습·평가] 모델 버전별 하루 CTR 표를 BigQuery에서 뽑는다(온라인 A/B 비교).
 
 `training/sql/ab_ctr_daily.sql` 하나를 실행한다. 노출·클릭·제외 기준은 `training/build_training_set.py`와 같다.
-결과 열: date(KST), model_version, impressions, clicks, ctr, readers.
+결과 열: date(KST), segment(real·collector), model_version, impressions, clicks, ctr, readers.
 
 사용:
   python training/ab_report.py                       # 오늘(KST)까지 최근 7일
@@ -26,7 +26,7 @@ from pathlib import Path
 KST = timezone(timedelta(hours=9))
 SQL = Path(__file__).parent / "sql" / "ab_ctr_daily.sql"
 TABLES = ("served", "actions", "excluded_readers")
-COLUMNS = ("date", "model_version", "impressions", "clicks", "ctr", "readers")
+COLUMNS = ("date", "segment", "model_version", "impressions", "clicks", "ctr", "readers")
 # Looker Studio 맞춤 쿼리의 날짜 범위 매개변수(@DS_START_DATE, @DS_END_DATE, YYYYMMDD 문자열)로 바꾼다.
 LOOKER_PARAMS = {
     "@action_last_date": "DATE_ADD(PARSE_DATE('%Y%m%d', @DS_END_DATE), INTERVAL 1 DAY)",
@@ -64,7 +64,7 @@ def table(rows: list[dict]) -> str:
     lines = ["| " + " | ".join(COLUMNS) + " |", "|" + "---|" * len(COLUMNS)]
     for r in rows:
         ctr = "" if r["ctr"] is None else f"{r['ctr']:.2%}"
-        lines.append(f"| {r['date']} | {r['model_version'] or 'NULL'} | {r['impressions']:,} | {r['clicks']:,} "
+        lines.append(f"| {r['date']} | {r['segment']} | {r['model_version'] or 'NULL'} | {r['impressions']:,} | {r['clicks']:,} "
                      f"| {ctr} | {r['readers']:,} |")
     return "\n".join(lines)
 
