@@ -72,7 +72,7 @@ GCP_PROJECT_ID=final-project-513508 python training/excluded_readers.py \
 
 같은 독자는 다시 넣지 않는다. 표가 없으면 만든다. 학습 쿼리는 이 표를 읽으므로, 처음 배포 전에 한 번 만들어 둬야 한다.
 
-⚠️ 수집기 독자는 **수집을 시작하기 전에** 이 표에 등록한다. 수집기 조건(`source='simulator'` action)은 action이 한 번도 없는 독자(노출만 받고 action 전송 실패)를 잡지 못한다. 그런 독자의 노출은 label=0으로 학습에 들어간다. 목록 파일의 `reader_ids`가 비어 있으면(실패한 시험) 아무것도 쓰지 않고 끝난다.
+⚠️ 수집기 독자는 **수집을 시작하기 전에** 이 표에 등록한다. 이때 `--reason`은 **`수집기`로 시작**한다(예: `--reason "수집기 12/9 관심사 독자(frontend #75)"`). 학습은 reason과 상관없이 모두 빼지만, 아래 모델별 CTR 표는 이 규칙으로 수집기 독자를 `collector`로 센다. 수집기 조건(`source='simulator'` action)은 action이 한 번도 없는 독자(노출만 받고 action 전송 실패)를 잡지 못한다. 그런 독자의 노출은 label=0으로 학습에 들어간다. 목록 파일의 `reader_ids`가 비어 있으면(실패한 시험) 아무것도 쓰지 않고 끝난다.
 
 수집기·부하 시험을 돌리는 순서:
 
@@ -117,8 +117,17 @@ GROUP BY 1, 2 ORDER BY 1, 2
 온라인에서 모델 버전별 클릭률을 비교하는 표다. `training/sql/ab_ctr_daily.sql` 하나를 실행한다.
 
 - 노출·클릭·제외 기준은 위 학습 쿼리(`training/build_training_set.py`)와 같다. 노출은 `clean.served` 1행, 클릭은 같은 `impression_id`의 `article_open`이다.
-- 가상 독자(`model_version='simulator'`)와 `clean.excluded_readers` 독자는 항상 뺀다.
+- 가상 독자(`model_version='simulator'`)는 항상 뺀다. `clean.excluded_readers` 독자는 수집기 독자가 아니면 뺀다(부하 시험 등).
 - 수집기 독자는 `segment='collector'`, 나머지는 `segment='real'`로 나눠 센다. 수집기 독자는 학습에서는 빼지만 실제 모델이 점수를 매긴 노출을 받으므로, 실제 독자가 적을 때 A/B 동작을 이 segment로 본다.
+- 수집기 독자는 `excluded_readers`에 있어도 아래 둘 중 하나면 `collector`로 센다. 수집기 독자는 수집 전에 `excluded_readers`에 등록하기 때문이다.
+
+  | 조건 | 어디서 | 잡는 독자 |
+  |---|---|---|
+  | `clean.actions.source='simulator'` action이 한 번이라도 있다(날짜 하한 없음) | `collector_readers` CTE | action을 보낸 수집기 독자 |
+  | `clean.excluded_readers.reason`이 `수집기`로 시작한다 | `excluded` CTE | action이 아직 없는(노출만 받은) 등록 수집기 독자 |
+
+  - 수집기 여부는 독자 단위다. 그래서 12/1 관심사 독자 100명(reason `12/1 관심사 독자 100명(표시 없음, ...)`)은 12/7부터 수집기로 쓰여 `source='simulator'` action이 생겼고, 12/2 노출도 `collector`로 센다.
+  - 12/8 기준 운영 `excluded_readers` 519명 중 수집기 독자는 위 100명뿐이고, reason이 `수집기`로 시작하는 행은 아직 없다.
 - `date`는 `served_date`(KST)다. 클릭은 `--end-date` 다음 날 action까지 본다. 그래서 오늘 행은 클릭이 덜 들어와 CTR이 낮게 나올 수 있다.
 - `model_version`이 NULL인 행은 backend가 `model_version`을 보내지 않은 노출이다.
 
@@ -128,6 +137,10 @@ GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --dry-run  # �
 ```
 
 결과 열은 `date`, `segment`, `model_version`, `impressions`, `clicks`, `ctr`, `readers`(그 날 노출을 받은 독자 수)다.
+
+⚠️ 이 표는 **모델 버전별 관측 CTR**이다. A/B 효과가 아니다. 지금은 독자를 무작위로 나눈 기록(`ab_arm`)이 `clean.served`에 없다. 그래서 같은 날 두 `model_version`이 보여도 champion이 바뀐 시각 앞뒤의 노출이라 시간대와 독자가 다르다. `ab_arm`이 기록되기 전에는 두 행의 CTR 차이를 모델 효과로 해석하지 않는다.
+
+읽는 바이트(운영, 2026-12-08 dry run): 7일(`--end-date 2026-12-08`) 전체 쿼리 **17,921,533 bytes(17.1 MiB)**. 그중 `collector_readers`(`clean.actions` 전체 이력, 날짜 하한 없음)만 dry run하면 **3,388,758 bytes(3.2 MiB)**다. `collector_readers`는 actions가 쌓이는 만큼 늘어난다. Looker Studio는 대시보드를 열거나 기간을 바꿀 때마다 다시 실행하므로, 연결 전에 `--dry-run`으로 다시 확인한다.
 
 ### A/B arm
 

@@ -48,7 +48,7 @@ def render(project: str, clean: str, looker: bool = False) -> str:
     for t in TABLES:   # format()은 주석의 중괄호도 건드리므로 정한 이름만 바꾼다
         text = text.replace(f"`{{clean_{t}}}`", f"`{project}.{clean}.{t}`")
     if looker:
-        for name, expr in LOOKER_PARAMS.items():   # @action_last_date를 @last_date보다 먼저 바꾼다
+        for name, expr in LOOKER_PARAMS.items():   # 어느 이름도 다른 이름의 부분 문자열이 아니라 순서는 무관하다
             text = text.replace(name, expr)
     return text
 

@@ -59,19 +59,36 @@ class CountIf:
         return self.n
 
 
+class LogicalOr:
+    def __init__(self):
+        self.v = False
+
+    def step(self, x):
+        self.v = self.v or bool(x)
+
+    def finalize(self):
+        return self.v
+
+
 def run_query(served, actions, excluded):
-    """A.render() SQL을 SQLite로 돌린다. 백틱과 @매개변수만 바꾸고 조건은 그대로 쓴다."""
+    """A.render() SQL을 SQLite로 돌린다. 백틱과 @매개변수만 바꾸고 조건은 그대로 쓴다.
+
+    excluded 항목은 reader_id 하나(reason='부하 시험') 또는 (reader_id, reason)이다.
+    """
     q = A.render("p", "clean").replace("`p.clean.", "").replace("`", "")
     q = re.sub(r"@(\w+)", r":\1", q)
     db = sqlite3.connect(":memory:")
     db.create_function("SAFE_DIVIDE", 2, lambda a, b: None if not b else a / b)
     db.create_aggregate("COUNTIF", 1, CountIf)
+    db.create_aggregate("LOGICAL_OR", 1, LogicalOr)
+    db.create_function("STARTS_WITH", 2, lambda s, p: None if s is None else s.startswith(p))
     db.execute("CREATE TABLE served (impression_id, reader_id, served_date, model_version)")
     db.execute("CREATE TABLE actions (impression_id, reader_id, event_type, event_date, source)")
-    db.execute("CREATE TABLE excluded_readers (reader_id)")
+    db.execute("CREATE TABLE excluded_readers (reader_id, reason)")
     db.executemany("INSERT INTO served VALUES (?, ?, ?, ?)", served)
     db.executemany("INSERT INTO actions VALUES (?, ?, ?, ?, ?)", actions)
-    db.executemany("INSERT INTO excluded_readers VALUES (?)", [(r,) for r in excluded])
+    db.executemany("INSERT INTO excluded_readers VALUES (?, ?)",
+                   [r if isinstance(r, tuple) else (r, "부하 시험") for r in excluded])
     params = {k: v.isoformat() for k, v in A.dates(date(2026, 12, 8), 2).items()}
     return [tuple(r) for r in db.execute(q, params)]
 
@@ -103,6 +120,24 @@ class Aggregate(unittest.TestCase):
                    ("x", None, "article_open", self.D8, "simulator")]
         self.assertEqual(run_query(served, actions, ["test", None]), [
             (self.D8, "collector", "pctr@7", 1, 1, 1.0, 1), (self.D8, "real", "pctr@7", 2, 0, 0.0, 1)])
+
+    def test_registered_collector_stays_collector(self):
+        # README 절차대로 수집 전에 excluded_readers에 등록한 수집기 독자도 collector로 센다.
+        #   col: 등록됐고 source='simulator' action이 있다(reason은 수집기 표시가 없는 옛 등록)
+        #   pre: reason이 '수집기'로 시작하고 action이 아직 없다(노출만 받음)
+        #   load: 부하 시험으로 등록, 수집기 아님 → 뺀다
+        served = [("i1", "real", self.D8, "pctr@7"), ("i2", "col", self.D8, "pctr@7"), ("i3", "col", self.D8, "pctr@7"),
+                  ("i4", "pre", self.D8, "pctr@7"), ("i5", "load", self.D8, "pctr@7")]
+        actions = [("i2", "col", "article_open", self.D8, "simulator")]
+        excluded = [("col", "12/1 관심사 독자 100명"), ("pre", "수집기 12/9 관심사 독자(frontend #75)"), ("load", "12/1 부하 시험")]
+        self.assertEqual(run_query(served, actions, excluded), [
+            (self.D8, "collector", "pctr@7", 3, 1, 1 / 3, 2), (self.D8, "real", "pctr@7", 1, 0, 0.0, 1)])
+
+    def test_collector_before_range_still_collector(self):
+        # 범위(12/7~12/8) 전 action으로만 수집기임이 드러난 독자도 collector로 센다(collector_readers에 하한이 없다)
+        served = [("i1", "old", self.D8, "pctr@7")]
+        actions = [("x", "old", "article_open", "2026-11-29", "simulator")]
+        self.assertEqual(run_query(served, actions, []), [(self.D8, "collector", "pctr@7", 1, 0, 0.0, 1)])
 
 
 if __name__ == "__main__":
