@@ -91,21 +91,54 @@ class Dag(unittest.TestCase):
             self.assertEqual(train.startup_timeout_seconds, 600)
             self.assertEqual(train.execution_timeout.total_seconds(), 3600)
             self.assertEqual(train.container_resources.limits["memory"], "5Gi")
-            self.assertEqual(train.skip_on_exit_code, [97, 98, 99])
+            self.assertEqual(train.skip_on_exit_code, [96, 98, 99])
 
-    def test_missing_script_in_old_image_skips_before_building_training_set(self):
-        """DAG가 학습 이미지보다 먼저 배포된 날: train_xgb.py가 없으면 BigQuery를 읽기 전에 97(skipped)로 끝난다."""
+    def run_pod_command(self, task_id, scripts):
+        """Pod 명령의 /app/training/을 임시 폴더로 바꿔 호스트에서 돌린다. scripts는 그 폴더에 둘 가짜 스크립트 이름이다.
+
+        가짜 스크립트는 받은 인자를 calls.txt에 한 줄로 남긴다. 실제 build_training_set.py(BigQuery)는 부르지 않는다."""
         import subprocess
-        for task_id in ("train_pctr", "train_pctr_xgb"):
-            command = T.dag.get_task(task_id).arguments[0]
-            # 이 테스트 환경에는 /app/training이 없다. 옛 이미지처럼 script가 없는 경우다.
+        import sys
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            training = Path(tmp) / "training"
+            training.mkdir()
+            log = Path(tmp) / "calls.txt"
+            for name in scripts:
+                (training / name).write_text(
+                    "import sys\n"
+                    f"open({str(log)!r}, 'a').write(' '.join([{name!r}] + sys.argv[1:]) + '\\n')\n", "utf-8")
+            command = (T.dag.get_task(task_id).arguments[0]
+                       .replace("python /app/training/", f"{sys.executable} {training}/")
+                       .replace("/app/training/", f"{training}/"))
+            self.assertNotIn("/app/", command)
             result = subprocess.run(["sh", "-c", command], capture_output=True, text=True, timeout=30)
-            self.assertEqual(result.returncode, T.SCRIPT_MISSING, result.stderr)
-            self.assertIn("가 없다", result.stderr)
-            self.assertNotIn("build_training_set", result.stderr)   # python을 부르지 않았다
+            calls = log.read_text("utf-8").splitlines() if log.exists() else []
+        return result, calls
+
+    def test_missing_xgb_script_in_old_image_skips_before_building_training_set(self):
+        """DAG가 학습 이미지보다 먼저 배포된 날: train_xgb.py가 없으면 BigQuery를 읽기 전에 96(skipped)으로 끝난다."""
+        result, calls = self.run_pod_command("train_pctr_xgb", ["build_training_set.py", "train_lgbm.py"])
+        self.assertEqual(result.returncode, T.SCRIPT_MISSING, result.stderr)
+        self.assertEqual(T.SCRIPT_MISSING, 96)   # 97은 #91 데이터 품질 실패(재시도 없이 failed)가 쓴다
+        self.assertIn("training/train_xgb.py가 없다", result.stderr)
+        self.assertEqual(calls, [])   # build_training_set.py를 부르지 않았다
+
+    def test_present_xgb_script_builds_then_trains(self):
+        result, calls = self.run_pod_command("train_pctr_xgb", ["build_training_set.py", "train_xgb.py"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["build_training_set.py",
+                                 "train_xgb.py --training-set /tmp/training_set.parquet --model-out /tmp/xgb.json"])
+
+    def test_lgbm_has_no_missing_script_guard(self):
+        """train_lgbm.py는 옛 이미지에도 있다. 없으면 96으로 조용히 넘기지 않고 실패한다."""
+        self.assertNotIn("if [ ! -f", T.dag.get_task("train_pctr").arguments[0])
+        result, calls = self.run_pod_command("train_pctr", ["build_training_set.py"])
+        self.assertNotIn(result.returncode, (0, T.SCRIPT_MISSING, T.NOT_PROMOTED, T.NOT_ENOUGH_CLICKS))
+        self.assertEqual(calls, ["build_training_set.py"])
 
     def test_skipped_xgb_does_not_fail_the_run(self):
-        """97로 skip되면 train_result는 skipped(all_success), restart는 그대로 돈다(all_done). run은 success다."""
+        """96으로 skip되면 train_result는 skipped(all_success), restart는 그대로 돈다(all_done). run은 success다."""
         self.assertEqual(T.dag.get_task("train_result").trigger_rule, "all_success")
         self.assertEqual(T.dag.get_task("restart_inference_server").trigger_rule, "all_done")
 

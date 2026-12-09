@@ -78,18 +78,18 @@ MLflow 서버는 클러스터 안에서만 접근된다. 로컬에서는 `MLFLOW
 1. `train_pctr` Pod: `training/build_training_set.py`로 training set을 만들고 `training/train_lgbm.py`로 학습·등록한다. champion과 비교한다.
    training set은 `clean.served`·`clean.actions`로 label을 만들고 Feast offline에서 served 시점 피처를 붙인다.
    최근 14일, 마지막 24시간은 valid, 끝 3시간은 클릭이 도착하지 않았을 수 있어 뺀다(모두 임시값).
-2. `train_pctr_xgb` Pod: 같은 `TRAIN_END`로 training set을 다시 만들고 `training/train_xgb.py`로 학습·등록한다(`pctr_xgb`). `train_pctr`가 성공하거나 skip(97·98·99)됐을 때만 돈다. 실패하면 돌지 않는다.
+2. `train_pctr_xgb` Pod: 같은 `TRAIN_END`로 training set을 다시 만들고 `training/train_xgb.py`로 학습·등록한다(`pctr_xgb`). `train_pctr`가 성공하거나 skip(96·98·99)됐을 때만 돈다. 실패하면 돌지 않는다.
    training set 쿼리가 하루 두 번 돈다. 12/9 실행 구간 기준 한 번에 약 0.21GB를 읽는다(entity 쿼리 dry run 59.6MB + Feast 원천 표 `feat.article_profile`·`reader_profile`·`reader_activity`·`reader_article` 전체 146MB 상한). 두 번째 Pod 때문에 한 달 약 6GB를 더 읽는다. GCS에 한 번만 쓰고 두 Pod가 같이 읽는 방식은 쓰기 권한과 정리 규칙이 새로 필요해서, 행 수가 늘어 비용이 커지면 바꾼다.
 3. `pctr@champion`이나 `pctr_xgb@champion`이 바뀌었으면 추론 서버를 롤링 재시작하고 새 Pod가 준비될 때까지 기다린다.
 
-배포 순서: 학습 이미지를 빌드·등록하고 Airflow Variable `train_work_image`를 새 태그로 바꾼 뒤 DAG를 배포한다. DAG가 먼저 배포되면 `train_pctr_xgb`는 옛 이미지에 `training/train_xgb.py`가 없어 97로 skip된다. 그날 `train_result`는 skipped, DAG run은 success이고, `train_pctr`·`restart_inference_server`는 평소대로 돈다. 로그에 "train_work_image에 training/train_xgb.py가 없다"가 남는다.
+배포 순서: 학습 이미지를 빌드·등록하고 Airflow Variable `train_work_image`를 새 태그로 바꾼 뒤 DAG를 배포한다. DAG가 먼저 배포되면 `train_pctr_xgb`는 옛 이미지에 `training/train_xgb.py`가 없어 96으로 skip된다. 그날 `train_result`는 skipped, DAG run은 success이고, `train_pctr`·`restart_inference_server`는 평소대로 돈다. 로그에 "train_work_image에 training/train_xgb.py가 없다"가 남는다. 이 가드는 `train_pctr_xgb`에만 있는 임시 가드다. `train_lgbm.py`는 옛 이미지에도 있으므로 `train_pctr`는 스크립트가 없으면 실패한다. 가드는 날짜 제한 없이 돌아서 이미지에서 `train_xgb.py`가 빠지면 매일 조용히 skip되고 treatment arm이 옛 모델에 고정된다. 새 이미지 배포를 확인하면 가드를 지운다.
 
 A/B 첫 설계(`pctr-ab-001`, #85)는 비교에서 진 LightGBM에 `challenger` alias를 붙였다. 지금 A/B는 XGBoost와 비교하므로 `train_lgbm.py`는 `challenger`를 붙이지 않는다. 운영 MLflow `pctr`에는 `champion` alias만 있다(12/9 확인).
 
 | 종료 코드 | 뜻 | Airflow |
 |---|---|---|
 | 0 | champion을 바꿨다 | 추론 서버 재시작 |
-| 97 | 학습 이미지에 그 학습 스크립트가 없다(DAG를 이미지보다 먼저 배포한 날). training set을 만들기 전에 끝난다 | skipped |
+| 96 | 학습 이미지에 `training/train_xgb.py`가 없다(DAG를 이미지보다 먼저 배포한 날, `train_pctr_xgb`만). training set을 만들기 전에 끝난다. 97은 #91 데이터 품질 실패가 쓰므로 피했다 | skipped |
 | 98 | 새 모델이 더 낫지 않다 | skipped |
 | 99 | 클릭이 부족하다 | skipped |
 

@@ -8,9 +8,9 @@ GCS에 한 번만 쓰고 같이 읽는 방식은 쓰기 권한·정리 규칙이
 한 Pod에 둘을 넣지 않은 것은 재시도(retries) 때 이미 등록한 LightGBM을 다시 학습·등록하지 않게 하려는 것이다.
 동시에 띄우지 않은 것은 worker 노드(e2-standard-2, 8GB)에 requests 3Gi Pod 두 개가 같이 뜨지 않을 수 있어서다.
 train_pctr_xgb는 train_pctr가 끝나거나 skip돼도 돈다(trigger_rule=none_failed). train_pctr가 실패하면 돌지 않는다.
-종료 코드 97(학습 이미지에 스크립트 없음)·98(champion 유지)·99(클릭 부족)는 skipped가 된다.
-97은 DAG를 학습 이미지보다 먼저 배포한 날(train_work_image에 training/train_xgb.py가 아직 없다)을 위한 것이다.
-training set을 만들기 전에 확인하고 건너뛴다. 그날 train_result는 skipped, DAG run은 success다.
+종료 코드 96(학습 이미지에 train_xgb.py 없음)·98(champion 유지)·99(클릭 부족)는 skipped가 된다.
+96은 DAG를 학습 이미지보다 먼저 배포한 날(train_work_image에 training/train_xgb.py가 아직 없다)을 위한 임시 가드다.
+train_pctr_xgb에만 있고, training set을 만들기 전에 확인하고 건너뛴다. 새 이미지로 바뀐 것을 확인하면 지운다. 그날 train_result는 skipped, DAG run은 success다.
 restart_inference_server는 학습 결과와 상관없이(trigger_rule=all_done) 매번 돈다.
 학습이 실패하면 train_result가 upstream_failed가 되어 DAG run은 실패로 남는다.
 A/B arm마다 읽는 모델(SERVING_ARMS, serving/ab.yaml과 같다)의 MLflow 버전과 추론 서버 Deployment의
@@ -53,8 +53,9 @@ ROLLOUT_TIMEOUT_S = 600
 VERSION_ANNOTATION = "news-rec/champion-version"
 # 추론 서버가 A/B arm마다 읽는 (등록 모델, alias). serving/ab.yaml arms 순서·값과 같아야 한다(tests/test_train_pctr_dag.py가 확인).
 SERVING_ARMS = (("pctr", "champion"), ("pctr_xgb", "champion"))
-# 학습 Pod 종료 코드. 98·99는 training/train_lgbm.py·train_xgb.py와 같다. 97은 아래 train_pod 명령이 낸다.
-SCRIPT_MISSING, NOT_PROMOTED, NOT_ENOUGH_CLICKS = 97, 98, 99
+# 학습 Pod 종료 코드. 98·99는 training/train_lgbm.py·train_xgb.py와 같다. 96은 아래 train_pod 명령이 낸다.
+# 97은 쓰지 않는다. #91(training/data_quality.py)이 97을 데이터 품질 실패(재시도 없이 failed)로 쓴다.
+SCRIPT_MISSING, NOT_PROMOTED, NOT_ENOUGH_CLICKS = 96, 98, 99
 
 
 def check_config(**context) -> None:
@@ -152,17 +153,26 @@ def restart_inference_server(**context) -> None:
     raise AirflowException(f"{namespace}/{name}의 새 Pod가 {ROLLOUT_TIMEOUT_S}초 안에 준비되지 않았다")
 
 
-def train_pod(task_id: str, script: str, model_out: str, **kwargs) -> KubernetesPodOperator:
-    """training set을 만들고 script로 학습하는 Pod. LightGBM·XGBoost가 같은 설정을 쓴다."""
+def train_pod(task_id: str, script: str, model_out: str, skip_if_missing: bool = False,
+              **kwargs) -> KubernetesPodOperator:
+    """training set을 만들고 script로 학습하는 Pod. LightGBM·XGBoost가 같은 설정을 쓴다.
+
+    skip_if_missing=True면 이미지에 script가 없을 때 96(skipped)으로 끝낸다. train_xgb.py만 쓴다.
+    train_lgbm.py는 옛 이미지에도 있으므로, 없으면 조용히 넘기지 않고 실패하는 것이 맞다.
+    """
+    guard = ""
+    if skip_if_missing:
+        # 임시: 학습 이미지가 아직 옛 버전이라 script가 없으면 training set을 만들지 않고 96(skipped)으로 끝낸다.
+        # 날짜 제한이 없어 이미지에서 빠지면 매일 조용히 skip되므로, 새 이미지 배포를 확인하면 지운다.
+        guard = (f"if [ ! -f /app/training/{script} ]; then "
+                 f"echo 'train_work_image에 training/{script}가 없다. 학습 이미지를 바꾸기 전이라 건너뛴다' >&2; "
+                 f"exit {SCRIPT_MISSING}; fi; ")
     return KubernetesPodOperator(
         task_id=task_id,
         name=task_id.replace("_", "-"),
         image="{{ var.value.train_work_image }}",
         cmds=["sh", "-c"],
-        # 학습 이미지가 아직 옛 버전이라 script가 없으면 training set을 만들지 않고 97(skipped)로 끝낸다.
-        arguments=[f"if [ ! -f /app/training/{script} ]; then "
-                   f"echo 'train_work_image에 training/{script}가 없다. 학습 이미지를 바꾸기 전이라 건너뛴다' >&2; "
-                   f"exit {SCRIPT_MISSING}; fi; "
+        arguments=[guard +
                    "python /app/training/build_training_set.py && "
                    f"python /app/training/{script} --training-set /tmp/training_set.parquet "
                    f"--model-out {model_out}"],
@@ -219,7 +229,8 @@ with DAG(
     # control arm(LightGBM, MLflow pctr)
     train = train_pod("train_pctr", "train_lgbm.py", "/tmp/lgbm.txt")
     # treatment arm(XGBoost, MLflow pctr_xgb). LightGBM이 champion을 유지(98)·클릭 부족(99)으로 skip돼도 돈다.
-    train_xgb = train_pod("train_pctr_xgb", "train_xgb.py", "/tmp/xgb.json", trigger_rule="none_failed")
+    train_xgb = train_pod("train_pctr_xgb", "train_xgb.py", "/tmp/xgb.json", skip_if_missing=True,
+                          trigger_rule="none_failed")
 
     # 학습이 실패·skip돼도 돈다. champion과 서빙 버전이 같으면 skip한다.
     restart = PythonOperator(task_id="restart_inference_server", python_callable=restart_inference_server,
