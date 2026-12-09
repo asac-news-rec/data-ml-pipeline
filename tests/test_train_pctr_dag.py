@@ -1,4 +1,4 @@
-"""train_pctr: champion·challenger 버전과 추론 서버 annotation을 비교해 필요할 때만 재시작한다."""
+"""train_pctr: LightGBM·XGBoost 학습 Pod, A/B arm 모델 버전과 추론 서버 annotation을 비교해 필요할 때만 재시작한다."""
 import importlib.util
 import io
 import json
@@ -81,19 +81,40 @@ class Restart(unittest.TestCase):
 
 class Dag(unittest.TestCase):
     def test_restart_runs_after_any_train_result(self):
-        self.assertEqual(T.dag.get_task("restart_inference_server").trigger_rule, "all_done")
+        restart = T.dag.get_task("restart_inference_server")
+        self.assertEqual(restart.trigger_rule, "all_done")
+        self.assertEqual(restart.upstream_task_ids, {"train_pctr_xgb"})   # 두 학습이 모두 끝난 뒤 한 번
 
-    def test_train_pod_waits_for_worker_node(self):
-        train = T.dag.get_task("train_pctr")
-        self.assertEqual(train.startup_timeout_seconds, 600)
-        self.assertEqual(train.execution_timeout.total_seconds(), 3600)
+    def test_train_pods_wait_for_worker_node(self):
+        for task_id in ("train_pctr", "train_pctr_xgb"):
+            train = T.dag.get_task(task_id)
+            self.assertEqual(train.startup_timeout_seconds, 600)
+            self.assertEqual(train.execution_timeout.total_seconds(), 3600)
+            self.assertEqual(train.container_resources.limits["memory"], "5Gi")
+            self.assertEqual(train.skip_on_exit_code, [98, 99])
+
+    def test_xgb_pod_runs_after_lgbm_with_same_training_window(self):
+        """XGBoost는 LightGBM 다음에 같은 TRAIN_END·설정으로 돈다. LightGBM이 skip(98·99)돼도 돌고, 실패하면 돌지 않는다."""
+        lgbm, xgb = T.dag.get_task("train_pctr"), T.dag.get_task("train_pctr_xgb")
+        self.assertEqual(xgb.upstream_task_ids, {"train_pctr"})
+        self.assertEqual(xgb.trigger_rule, "none_failed")
+        self.assertEqual(lgbm.env_vars, xgb.env_vars)
+        self.assertIn("training/train_lgbm.py", lgbm.arguments[0])
+        self.assertIn("training/train_xgb.py", xgb.arguments[0])
+        self.assertEqual((lgbm.name, xgb.name), ("train-pctr", "train-pctr-xgb"))
 
     def test_failed_training_fails_the_run(self):
         """restart(all_done)만 leaf면 학습이 실패해도 run이 success다. train_result leaf가 실패를 남긴다."""
         result = T.dag.get_task("train_result")
-        self.assertEqual(result.upstream_task_ids, {"train_pctr"})
+        self.assertEqual(result.upstream_task_ids, {"train_pctr", "train_pctr_xgb"})
         self.assertEqual(result.trigger_rule, "all_success")   # train 실패 → upstream_failed, skip → skip
         self.assertEqual({t.task_id for t in T.dag.leaves}, {"restart_inference_server", "train_result"})
+
+    def test_serving_arms_match_ab_yaml(self):
+        """재시작 조건(SERVING_ARMS)이 추론 서버가 읽는 arm 모델(serving/ab.yaml)과 같아야 한다."""
+        import yaml
+        config = yaml.safe_load((Path(__file__).resolve().parents[1] / "serving" / "ab.yaml").read_text("utf-8"))
+        self.assertEqual(T.SERVING_ARMS, tuple((arm["model"], arm["alias"]) for arm in config["arms"]))
 
 
 def http_error(code, error_code=None):
@@ -127,27 +148,40 @@ class AliasVersion(unittest.TestCase):
 
 
 class ServingVersions(unittest.TestCase):
-    def call(self, champion, challenger):
-        versions = {"champion": champion, "challenger": challenger}
-        with patch.object(T, "alias_version", side_effect=lambda uri, alias: versions[alias]):
-            return T.serving_versions("http://mlflow")
+    def call(self, lgbm, xgb):
+        versions = {"pctr": lgbm, "pctr_xgb": xgb}
+        with patch.object(T, "alias_version", side_effect=lambda uri, alias, model: versions[model]) as read:
+            result = T.serving_versions("http://mlflow")
+        self.assertEqual([c.args for c in read.call_args_list],
+                         [("http://mlflow", "champion", "pctr"), ("http://mlflow", "champion", "pctr_xgb")])
+        return result
 
-    def test_without_challenger_matches_old_annotation(self):
-        """challenger가 없으면 예전 annotation 값("6")과 같아 A/B 배포만으로는 재시작하지 않는다."""
+    def test_without_xgb_matches_old_annotation(self):
+        """pctr_xgb@champion이 없으면 예전 annotation 값("6")과 같아 이 배포만으로는 재시작하지 않는다."""
         self.assertEqual(self.call("6", None), "6")
 
-    def test_with_challenger_joins_both(self):
-        self.assertEqual(self.call("6", "5"), "6,5")
+    def test_with_xgb_joins_both(self):
+        self.assertEqual(self.call("6", "2"), "6,2")
 
-    def test_no_champion_is_none(self):
-        self.assertIsNone(self.call(None, "5"))
+    def test_no_control_model_is_none(self):
+        self.assertIsNone(self.call(None, "2"))
+
+    def test_describe_names_models(self):
+        self.assertEqual(T.describe("6,2"), "pctr v6, pctr_xgb v2")
+        self.assertEqual(T.describe("6"), "pctr v6, pctr_xgb 없음")
+        self.assertEqual(T.describe(None), "버전 표시 없음")
 
 
-class RestartOnChallenger(unittest.TestCase):
+class RestartOnTreatment(unittest.TestCase):
     run_restart = Restart.run_restart
 
-    def test_new_challenger_restarts(self):
-        """champion은 그대로(6)이고 challenger만 생겨도(6,5) 재시작한다."""
-        apps = self.run_restart("6,5", [deployment(annotation="6"), deployment(annotation="6,5")])
+    def test_new_treatment_model_restarts(self):
+        """pctr는 그대로(6)이고 pctr_xgb champion만 생겨도(6,2) 재시작한다."""
+        apps = self.run_restart("6,2", [deployment(annotation="6"), deployment(annotation="6,2")])
         body = apps.patch_namespaced_deployment.call_args.args[2]
-        self.assertEqual(body["spec"]["template"]["metadata"]["annotations"][T.VERSION_ANNOTATION], "6,5")
+        self.assertEqual(body["spec"]["template"]["metadata"]["annotations"][T.VERSION_ANNOTATION], "6,2")
+
+    def test_old_challenger_annotation_restarts(self):
+        """A/B 001(champion,challenger)의 annotation "6,5"는 pctr_xgb 버전이 아니다. 값이 달라 재시작한다."""
+        apps = self.run_restart("6,2", [deployment(annotation="6,5"), deployment(annotation="6,2")])
+        apps.patch_namespaced_deployment.assert_called_once()

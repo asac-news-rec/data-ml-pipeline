@@ -35,14 +35,14 @@ def scores_by_id(online_ids):
 
 
 def first_deploy_router(model):
-    """첫 배포: challenger alias가 MLflow에 없다. serving/ab.py load_router를 그대로 거친다."""
+    """첫 배포: treatment 모델(pctr_xgb@champion)이 MLflow에 없다. serving/ab.py load_router를 그대로 거친다."""
     from serving import ab
 
     class NoAlias(Exception):
         error_code = "INVALID_PARAMETER_VALUE"
 
     def make_model(uri=None):
-        if uri.endswith("@challenger"):
+        if uri == "models:/pctr_xgb@champion":
             return MagicMock(load=MagicMock(side_effect=NoAlias("alias 없음")))
         return model
 
@@ -112,7 +112,7 @@ class Recommend(unittest.TestCase):
         A.app.state.store = MagicMock()
         A.app.state.model = None   # 서버는 app.state.router만 쓴다. 남은 참조가 있으면 바로 실패하게 둔다
         self.model = MagicMock(version="pctr@3")
-        A.app.state.router = Router(Config("e", "s", (Arm("control", "champion", 100),)),
+        A.app.state.router = Router(Config("e", "s", (Arm("control", "pctr", "champion", 100),)),
                                     {"control": self.model})
         A.app.state.pool = pool()
         A.app.state.lists = R.MemoryLists()
@@ -149,16 +149,16 @@ class Recommend(unittest.TestCase):
 
     def test_arm_model_scores_and_next_page_keeps_first_arm(self):
         """독자의 arm 모델로 점수를 내고, 다음 페이지는 그사이 비율이 바뀌어도 첫 조회의 arm·모델을 쓴다."""
-        other = MagicMock(version="pctr@2")
+        other = MagicMock(version="pctr_xgb@2")
         other.predict.side_effect = self.model.predict.side_effect
-        treatment = Router(Config("e", "s", (Arm("treatment", "challenger", 100),)), {"treatment": other})
+        treatment = Router(Config("e", "s", (Arm("treatment", "pctr_xgb", "champion", 100),)), {"treatment": other})
         A.app.state.router = treatment
         first = self.call(category="정치")
-        self.assertEqual((first.ab_arm, first.model_version), ("treatment", "pctr@2"))
-        A.app.state.router = Router(Config("e", "s", (Arm("control", "champion", 100),)),
+        self.assertEqual((first.ab_arm, first.model_version), ("treatment", "pctr_xgb@2"))
+        A.app.state.router = Router(Config("e", "s", (Arm("control", "pctr", "champion", 100),)),
                                     {"control": self.model})
         second = self.call(category="정치", cursor=first.next_cursor)
-        self.assertEqual((second.ab_arm, second.model_version), ("treatment", "pctr@2"))
+        self.assertEqual((second.ab_arm, second.model_version), ("treatment", "pctr_xgb@2"))
 
     def test_list_saved_before_ab_has_no_arm(self):
         """A/B 배포 전에 저장한 목록(ab_arm 키 없음)의 다음 페이지는 ab_arm=null(실험 미참여)이다.
@@ -169,7 +169,7 @@ class Recommend(unittest.TestCase):
         saved = json.loads(A.app.state.lists.get(key))
         del saved["ab_arm"]   # 배포 전 서버는 이 키를 쓰지 않았다
         A.app.state.lists.set(key, json.dumps(saved), R.LIST_TTL_S)
-        A.app.state.router = Router(Config("e", "s", (Arm("treatment", "challenger", 100),)),
+        A.app.state.router = Router(Config("e", "s", (Arm("treatment", "pctr_xgb", "champion", 100),)),
                                     {"treatment": self.model})
         second = self.call(category="정치", cursor=R.encode_cursor(list_id, 20))
         self.assertEqual((second.ab_arm, second.model_version), (None, "pctr@1"))
@@ -177,7 +177,7 @@ class Recommend(unittest.TestCase):
 
     def test_pinned_rollback_is_outside_experiment(self):
         """MODEL_URI 버전 고정 롤백 중에는 첫 조회·다음 페이지 모두 ab_arm=null이고, /v1/model에 실험 꺼짐이 보인다."""
-        arms = (Arm("control", "champion", 50), Arm("treatment", "challenger", 50))
+        arms = (Arm("control", "pctr", "champion", 50), Arm("treatment", "pctr_xgb", "champion", 50))
         A.app.state.router = Router(Config("e", "s", arms), {"control": self.model, "treatment": self.model},
                                     pinned="models:/pctr/5")
         first = self.call(category="정치")
@@ -185,9 +185,11 @@ class Recommend(unittest.TestCase):
         self.assertEqual((first.ab_arm, second.ab_arm), (None, None))
         info = A.model_version()
         self.assertEqual((info["ab_enabled"], info["pinned_model_uri"]), (False, "models:/pctr/5"))
+        self.assertEqual(info["arm_models"], {"control": "models:/pctr@champion",
+                                              "treatment": "models:/pctr_xgb@champion"})
 
-    def test_first_deploy_without_challenger_is_outside_experiment(self):
-        """첫 배포(challenger 미등록)면 treatment도 champion 모델이라 실험을 끈다. 첫 조회·다음 페이지 모두 ab_arm=null."""
+    def test_first_deploy_without_treatment_model_is_outside_experiment(self):
+        """첫 배포(pctr_xgb 미등록)면 treatment도 control 모델이라 실험을 끈다. 첫 조회·다음 페이지 모두 ab_arm=null."""
         A.app.state.router = first_deploy_router(self.model)
         for reader in ("r1", "r2", "r3", "r4"):
             first = A.recommend(A.RecommendRequest(reader_id=reader, category="정치"))

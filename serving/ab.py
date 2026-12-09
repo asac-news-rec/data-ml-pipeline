@@ -1,4 +1,7 @@
-"""A/B 테스트. reader_id 해시로 독자의 arm을 고르고, arm마다 MLflow alias가 가리키는 모델로 점수를 낸다.
+"""A/B 테스트. reader_id 해시로 독자의 arm을 고르고, arm마다 MLflow 등록 모델(model@alias)로 점수를 낸다.
+
+12/8 멘토링: 같은 LightGBM의 학습 날짜만 다른 champion·challenger는 A/B로 보기 어렵다. 그래서 arm마다 다른 등록 모델
+(control = LightGBM pctr, treatment = XGBoost pctr_xgb)을 읽는다. 매일 재학습·champion 교체는 각 모델 안에서 그대로 한다.
 
 비율은 환경 변수가 아니라 serving/ab.yaml에 고정한다(12/5 멘토링). 부하 시험이든 운영이든 같은 비율로 나뉜다.
 비율만 바꿔도 이미지를 다시 배포해야 한다.
@@ -22,8 +25,13 @@ logger = logging.getLogger("uvicorn.error")
 @dataclass(frozen=True)
 class Arm:
     name: str
+    model: str   # MLflow 등록 모델 이름(pctr, pctr_xgb)
     alias: str
     percent: int
+
+    @property
+    def uri(self) -> str:
+        return f"models:/{self.model}@{self.alias}"
 
 
 @dataclass(frozen=True)
@@ -36,9 +44,11 @@ class Config:
 def load_config(path: Path = CONFIG_PATH) -> Config:
     """ab.yaml을 읽고 검사한다. 틀리면 ValueError(추론 서버는 시작하지 않는다)."""
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
-    arms = tuple(Arm(str(a["name"]), str(a["alias"]), a["percent"]) for a in raw.get("arms") or [])
     if not raw.get("experiment") or not raw.get("salt"):
         raise ValueError("ab.yaml에 experiment와 salt가 필요하다")
+    if any(not a.get(key) for a in raw.get("arms") or [] for key in ("name", "model", "alias")):
+        raise ValueError("ab.yaml arms마다 name, model, alias가 필요하다")
+    arms = tuple(Arm(str(a["name"]), str(a["model"]), str(a["alias"]), a["percent"]) for a in raw.get("arms") or [])
     if not arms:
         raise ValueError("ab.yaml에 arms가 없다")
     if len({arm.name for arm in arms}) != len(arms):
@@ -98,32 +108,21 @@ class Router:
         return {arm.name: self.models[arm.name].version for arm in self.config.arms}
 
 
-def model_name(uri: str) -> str:
-    """models:/pctr@champion, models:/pctr/5 → pctr"""
-    return uri.removeprefix("models:/").split("@")[0].split("/")[0]
-
-
-def uri_alias(uri: str) -> str | None:
-    """models:/pctr@champion → champion. models:/pctr/5(버전 고정)·models:/pctr → None"""
-    text = uri.removeprefix("models:/")
-    return text.split("@", 1)[1] if "@" in text else None
-
-
 def is_missing_alias(exc: Exception) -> bool:
     return getattr(exc, "error_code", None) in MISSING_ALIAS
 
 
 def load_router(config: Config | None = None, make_model=Model) -> Router:
-    """arm마다 모델을 읽는다.
+    """arm마다 ab.yaml의 models:/{model}@{alias} 모델을 읽는다.
 
     - MODEL_URI(MLflow)가 없으면(GCS·로컬 파일) 모델 하나를 모든 arm이 같이 쓴다.
-    - MODEL_URI가 첫 arm alias(models:/pctr@champion)가 아니면(models:/pctr/5 같은 버전 고정이나 다른 alias)
+    - MODEL_URI가 첫 arm URI(models:/pctr@champion)가 아니면(models:/pctr/5 같은 버전 고정이나 다른 alias)
       그 URI 모델 하나를 모든 arm이 같이 쓰고 실험을 끈다(pick()이 arm=None, 경고 로그).
       Deployment env만 바꾸는 롤백을 지키려는 것이다.
-    - 첫 arm(control)의 alias는 꼭 있어야 한다. 없으면 시작하지 않는다.
-    - 나머지 arm은 alias가 MLflow에 없거나, 모델 피처 열이 이 서버와 달라 못 읽으면 첫 arm 모델로 점수를 내고
-      실험을 끈다(fallback_arms, pick()이 arm=None). 첫 배포처럼 challenger가 아직 없을 때가 이 경우다.
-      challenger 하나 때문에 champion 배포까지 막히지 않게 하려는 것이다(피처를 바꿔 champion만 새 열 모델로 옮긴 경우).
+    - 첫 arm(control) 모델은 꼭 있어야 한다. 없으면 시작하지 않는다.
+    - 나머지 arm은 등록 모델·alias가 MLflow에 없거나, 모델 피처 열이 이 서버와 달라 못 읽으면 첫 arm 모델로 점수를 내고
+      실험을 끈다(fallback_arms, pick()이 arm=None). 첫 배포처럼 pctr_xgb@champion이 아직 없을 때가 이 경우다.
+      treatment 하나 때문에 control 배포까지 막히지 않게 하려는 것이다.
       응답 ab_arm이 null이라 arm별 집계에서 빠지고, model_version에는 실제 모델이 실린다.
     - MLflow 장애처럼 그 밖의 실패는 숨기지 않고 시작을 멈춘다(쿠버네티스가 다시 띄운다).
     """
@@ -134,28 +133,27 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
         model.load()
         return Router(config, {arm.name: model for arm in config.arms})
 
-    name, by_alias, models, failed = model_name(base), {}, {}, set()
     first = config.arms[0]
-    if uri_alias(base) != first.alias:
-        logger.warning("MODEL_URI=%s가 models:/%s@%s가 아니다. A/B를 끄고 모든 arm이 이 모델로 점수를 낸다",
-                       base, name, first.alias)
+    if base != first.uri:
+        logger.warning("MODEL_URI=%s가 %s가 아니다. A/B를 끄고 모든 arm이 이 모델로 점수를 낸다", base, first.uri)
         model = make_model(base)
         model.load()
         return Router(config, {arm.name: model for arm in config.arms}, pinned=base)
+    by_uri, models, failed = {}, {}, set()
     for arm in config.arms:
-        if arm.alias not in by_alias:
-            model = make_model(f"models:/{name}@{arm.alias}")
+        if arm.uri not in by_uri:
+            model = make_model(arm.uri)
             try:
                 model.load()
             except Exception as exc:
                 # serving/model.py Model.load는 피처 열이 다르면 RuntimeError를 낸다. MlflowException은 RuntimeError가 아니다.
                 if arm is first or not (is_missing_alias(exc) or type(exc) is RuntimeError):
                     raise
-                logger.warning("%s@%s를 읽지 못했다(%s). arm %s는 %s 모델로 점수를 내고 A/B를 끈다(ab_arm=null)",
-                               name, arm.alias, exc, arm.name, first.name)
-                model = by_alias[first.alias]
-                failed.add(arm.alias)
-            by_alias[arm.alias] = model
-        models[arm.name] = by_alias[arm.alias]
-    fallback = tuple(arm.name for arm in config.arms if arm.alias in failed)
+                logger.warning("%s를 읽지 못했다(%s). arm %s는 %s 모델로 점수를 내고 A/B를 끈다(ab_arm=null)",
+                               arm.uri, exc, arm.name, first.name)
+                model = by_uri[first.uri]
+                failed.add(arm.uri)
+            by_uri[arm.uri] = model
+        models[arm.name] = by_uri[arm.uri]
+    fallback = tuple(arm.name for arm in config.arms if arm.uri in failed)
     return Router(config, models, fallback_arms=fallback)

@@ -25,14 +25,14 @@ def request(**changes) -> A.RankRequest:
 
 
 def first_deploy_router(model):
-    """첫 배포: challenger alias가 MLflow에 없다. serving/ab.py load_router를 그대로 거친다."""
+    """첫 배포: treatment 모델(pctr_xgb@champion)이 MLflow에 없다. serving/ab.py load_router를 그대로 거친다."""
     from serving import ab
 
     class NoAlias(Exception):
         error_code = "INVALID_PARAMETER_VALUE"
 
     def make_model(uri=None):
-        if uri.endswith("@challenger"):
+        if uri == "models:/pctr_xgb@champion":
             return MagicMock(load=MagicMock(side_effect=NoAlias("alias 없음")))
         return model
 
@@ -46,7 +46,7 @@ class RankApi(unittest.TestCase):
         A.app.state.store = MagicMock()
         A.app.state.model = None   # 서버는 app.state.router만 쓴다. 남은 참조가 있으면 바로 실패하게 둔다
         self.model = MagicMock(version="v")
-        A.app.state.router = Router(Config("e", "s", (Arm("control", "champion", 100),)),
+        A.app.state.router = Router(Config("e", "s", (Arm("control", "pctr", "champion", 100),)),
                                     {"control": self.model})
 
     def test_duplicate_and_top_k_rejected(self):
@@ -86,7 +86,7 @@ class RankApi(unittest.TestCase):
         self.assertEqual([i.reason for i in out.unscored], ["UNKNOWN_ARTICLE"])
 
     def test_pinned_rollback_rank_has_no_arm(self):
-        A.app.state.router = Router(Config("e", "s", (Arm("control", "champion", 100),)),
+        A.app.state.router = Router(Config("e", "s", (Arm("control", "pctr", "champion", 100),)),
                                     {"control": self.model}, pinned="models:/pctr/5")
         online = pd.DataFrame({"u_emb": [None] * 3, "a_emb": [None] * 3})
         self.model.predict.return_value = np.array([0.1, 0.3, 0.2])
@@ -94,7 +94,7 @@ class RankApi(unittest.TestCase):
             self.assertIsNone(A.rank(request()).ab_arm)
 
     def test_first_deploy_rank_has_no_arm(self):
-        """첫 배포(challenger 미등록)면 /v1/rank 응답 ab_arm도 null이다."""
+        """첫 배포(pctr_xgb 미등록)면 /v1/rank 응답 ab_arm도 null이다."""
         A.app.state.router = first_deploy_router(self.model)
         online = pd.DataFrame({"u_emb": [None] * 3, "a_emb": [None] * 3})
         self.model.predict.return_value = np.array([0.1, 0.3, 0.2])

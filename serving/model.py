@@ -1,4 +1,7 @@
-"""LightGBM 모델 로드. MLflow models:/pctr@champion, GCS 파일(gs://), 로컬 파일 중 하나."""
+"""PCTR 모델 로드. MLflow models:/pctr@champion(LightGBM)·models:/pctr_xgb@champion(XGBoost), GCS 파일(gs://), 로컬 파일 중 하나.
+
+GCS·로컬 파일은 LightGBM만 읽는다. MLflow 모델은 MLmodel의 flavor(lightgbm·xgboost)를 보고 읽는다.
+"""
 import os
 from pathlib import Path
 
@@ -23,6 +26,7 @@ class Model:
         self.uri = (os.environ.get("MODEL_URI", "") if uri is None else uri).strip()
         self.source = os.environ.get("MODEL_PATH", "models/lgbm.txt").strip()
         self.model = None
+        self.flavor = "lightgbm"
         self.version = "unknown"
 
     def load(self) -> None:
@@ -31,15 +35,24 @@ class Model:
         if self.uri:
             import mlflow
             import mlflow.lightgbm
+            import mlflow.models
             from mlflow import MlflowClient
 
             tracking = os.environ.get("MLFLOW_TRACKING_URI")
             if not tracking:
                 raise RuntimeError("MODEL_URI를 쓰려면 MLFLOW_TRACKING_URI가 필요하다")
             mlflow.set_tracking_uri(tracking)
-            loaded = mlflow.lightgbm.load_model(self.uri)
-            # sklearn 방식으로 등록한 모델은 predict가 확률이 아니라 0/1이라 안의 Booster를 쓴다.
-            self.model = loaded if isinstance(loaded, lgb.Booster) else loaded.booster_
+            if "xgboost" in mlflow.models.get_model_info(self.uri).flavors:
+                import mlflow.xgboost
+
+                # training/train_xgb.py가 Booster로 등록한다. sklearn 방식(XGBClassifier)이면 안의 Booster를 쓴다.
+                loaded = mlflow.xgboost.load_model(self.uri)
+                self.model = loaded.get_booster() if hasattr(loaded, "get_booster") else loaded
+                self.flavor = "xgboost"
+            else:
+                loaded = mlflow.lightgbm.load_model(self.uri)
+                # sklearn 방식으로 등록한 모델은 predict가 확률이 아니라 0/1이라 안의 Booster를 쓴다.
+                self.model = loaded if isinstance(loaded, lgb.Booster) else loaded.booster_
             self.version = self._mlflow_version(MlflowClient())
         elif self.source.startswith("gs://"):
             # MLflow 서버가 뜨기 전의 임시 경로. 버전은 GCS 객체 generation이다(덮어쓰면 바뀐다).
@@ -54,8 +67,13 @@ class Model:
             self.version = f"local@{int(path.stat().st_mtime)}"
 
         # 열 순서가 다르면 점수가 조용히 틀린다. 시작할 때 막는다.
-        if self.model.feature_name() != feature_names():
+        if self.feature_names() != feature_names():
             raise RuntimeError("모델 feature 이름·순서가 serving/features.py와 다르다")
+
+    def feature_names(self) -> list[str]:
+        if self.flavor == "xgboost":
+            return list(self.model.feature_names or [])
+        return self.model.feature_name()
 
     def _mlflow_version(self, client) -> str:
         text = self.uri.removeprefix("models:/")
@@ -66,6 +84,10 @@ class Model:
         return self.uri
 
     def predict(self, matrix: np.ndarray) -> np.ndarray:
+        if self.flavor == "xgboost":
+            # binary:logistic이라 확률이 나온다. 보정(Platt)은 training/train_xgb.py가 모델 안에 넣었다.
+            # 열 이름·순서는 load()에서 확인했다. NaN은 결측으로 본다(학습과 같다).
+            return self.model.inplace_predict(matrix)
         return self.model.predict(matrix)
 
 
