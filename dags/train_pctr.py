@@ -73,6 +73,11 @@ class TrainPodOperator(KubernetesPodOperator):
             raise
         except AirflowException as exc:
             code = exit_code(remote_pod, self.base_container_name)
+            if code is None:
+                # remote_pod가 없거나 학습 컨테이너에 terminated가 없다(노드 유실 등). 97인지 알 수 없으니
+                # 일반 실패로 retries를 따른다. 다음 시도가 97을 읽으면 그때 재시도 없이 멈춘다.
+                self.log.warning("학습 Pod 종료 코드를 읽지 못했다(remote_pod 또는 terminated 없음). "
+                                 "일반 실패로 보고 retries만큼 다시 돈다.")
             if code in NO_RETRY_EXIT_CODES:
                 raise AirflowFailException(
                     f"학습 Pod 종료 코드 {code}: 데이터 품질 실패. 재시도하지 않는다. "

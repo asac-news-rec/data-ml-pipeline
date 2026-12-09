@@ -144,6 +144,21 @@ class TrainPodExitCodes(unittest.TestCase):
             self.finish(1)
         self.assertNotIsInstance(ctx.exception, (AirflowFailException, AirflowSkipException))
 
+    def test_unknown_exit_code_retries_with_warning(self):
+        """terminated가 없어 종료 코드를 못 읽으면(노드 유실 등) 97인지 모르므로 일반 실패로 retries를 따른다."""
+        train = T.dag.get_task("train_pctr")
+        pod = finished_pod(1)
+        pod.status.container_statuses[0].state = SimpleNamespace(terminated=None)
+        with patch.object(T.KubernetesPodOperator, "process_pod_deletion"), \
+             patch.object(T.KubernetesPodOperator, "patch_already_checked"), \
+             patch.object(T.KubernetesPodOperator, "is_istio_enabled", return_value=False), \
+             patch.object(type(train), "log", new_callable=MagicMock) as log, \
+             self.assertRaises(AirflowException) as ctx:
+            train.cleanup(pod=pod, remote_pod=pod, context={"ti": MagicMock()})
+        self.assertNotIsInstance(ctx.exception, (AirflowFailException, AirflowSkipException))
+        self.assertIn("종료 코드를 읽지 못했다", log.warning.call_args[0][0])
+        self.assertIsNone(T.exit_code(None, "base"))
+
     def test_failure_message_has_no_pod_spec(self):
         """log_pod_spec_on_failure=False: 실패 예외에 V1Pod 전체(env 등)를 넣지 않는다."""
         self.assertFalse(T.dag.get_task("train_pctr").log_pod_spec_on_failure)

@@ -50,6 +50,7 @@
   `dags/materialize_feast.py`(#16), `dags/load_raw.py`(#32), `dags/clean_events.py`(#34),
   `dags/embed_articles.py`(#36), `dags/build_feast_sources.py`(#38), `dags/generate_news.py`,
   `dags/simulate_readers.py`(#44), `dags/train_pctr.py`(#52), `dags/build_news_rakings_airflow.py`),
+  DAG가 import하는 공용 모듈 `dags/slack_alert.py`(#90, DAG 아님. 실패 알림, Airflow Variable `slack_webhook_url`),
   학습 `training/`(training set·LightGBM·MLflow),
   추론 서버 `serving/`(`/v1/rank`·`/v1/recommend`), GCS → BigQuery raw 적재
   `ingest/load_raw.py`, raw → clean 정제 `transform/clean_events.py`, 기사 임베딩

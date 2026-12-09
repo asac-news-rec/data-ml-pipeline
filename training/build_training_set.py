@@ -99,7 +99,8 @@ def entity_frame(rows, valid_from: datetime):
 def stop_before_features(entity) -> tuple[int, str] | None:
     """Feast 조회 전에 멈출 이유. (종료 코드, 문구) 또는 None.
 
-    valid 구간에 impression·클릭이 0건이면 수집 중단이다(97, failed). 클릭 부족(99, skip)으로 조용히 넘기지 않는다.
+    valid 구간에 impression·클릭이 0건이거나, impression은 평소만큼 있는데 클릭 비율이 하한보다 낮으면
+    수집 중단이다(97, failed). 클릭 부족(99, skip)으로 조용히 넘기지 않는다.
     최근 로그는 있는데 train 구간 impression이 없으면 99(skip)다.
     """
     import data_quality   # 같은 training/ 폴더
@@ -136,6 +137,11 @@ def main() -> None:
               "학습하지 않는다.")
         sys.exit(NOT_ENOUGH_CLICKS)
     include = os.environ.get("TRAIN_INCLUDE_SIMULATOR", "false").strip().lower() == "true"
+    import data_quality   # 같은 training/ 폴더
+    mismatch = data_quality.config_mismatch(include)
+    if mismatch:   # BigQuery·Feast 조회 전에 멈춘다
+        print(f"데이터 품질 실패: {mismatch}")
+        sys.exit(data_quality.EXIT_CODE)
     query = QUERY.format(clean=f"{project}.{os.environ.get('CLEAN_BQ_DATASET', 'clean')}")
     types = {"start": "TIMESTAMP", "stop": "TIMESTAMP", "action_end": "TIMESTAMP",
              "first_date": "DATE", "last_date": "DATE", "action_last_date": "DATE"}

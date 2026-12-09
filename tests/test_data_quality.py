@@ -118,10 +118,48 @@ class CollectionStopped(unittest.TestCase):
         self.assertIn("clean.served", Q.collection_stopped(df[df["split"] == "train"]))
         self.assertIn("clean.served", Q.collection_stopped(df.iloc[0:0]))
 
+    def test_partial_click_drop_is_stopped(self):
+        """valid impression이 평소만큼(min_valid_rows 이상) 있는데 클릭 비율이 하한보다 낮으면 99로 넘기지 않는다."""
+        df = frame(n=1100, valid=600, ctr=0.005)   # valid 600행에 클릭 3건(0.5%)
+        self.assertIn("클릭 로그 일부", Q.collection_stopped(df, SMALL))
+        self.assertIsNone(Q.collection_stopped(df))   # 기본 기준(valid 3,000행)보다 적으면 저트래픽이다
+        self.assertIsNone(Q.collection_stopped(frame(n=1100, valid=600, ctr=0.01), SMALL))   # 경계는 통과
+
+    def test_upstream_late_hint(self):
+        df = frame()
+        df.loc[df["split"] == "valid", "label"] = 0
+        self.assertIn("Clear", Q.collection_stopped(df))
+        self.assertIn("Clear", Q.collection_stopped(df.iloc[0:0]))
+
     def test_zero_train_clicks_with_recent_clicks_is_not_stopped(self):
         df = frame()
         df.loc[df["split"] == "train", "label"] = 0
         self.assertIsNone(Q.collection_stopped(df))
+
+
+class ConfigMismatch(unittest.TestCase):
+    """기준값은 train_include_simulator=true 기준이다. 다르면 BigQuery 조회 전에 97로 멈춘다."""
+
+    def test_mismatch(self):
+        self.assertTrue(Q.BASELINE_INCLUDE_SIMULATOR)
+        self.assertIsNone(Q.config_mismatch(True))
+        self.assertIn("train_include_simulator=false", Q.config_mismatch(False))
+
+    def test_build_stops_before_bigquery(self):
+        try:
+            import build_training_set as B
+            from google.cloud import bigquery
+            import feast  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"학습 데이터 묶음이 없다: {exc}")
+        env = {"GCP_PROJECT_ID": "p", "TRAIN_END": "2026-12-08T17:30:00+00:00",
+               "DATA_VALID_FROM": "2026-11-27T06:00Z", "TRAIN_INCLUDE_SIMULATOR": "false"}
+        with mock.patch.dict("os.environ", env), mock.patch.object(bigquery, "Client") as client, \
+                redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as ctx:
+            B.main()
+        self.assertEqual(ctx.exception.code, Q.EXIT_CODE)
+        client.assert_not_called()
+        self.assertIn("데이터 품질 실패: train_include_simulator=false", out.getvalue())
 
 
 class BuildStopsBeforeFeatures(unittest.TestCase):
@@ -177,6 +215,13 @@ class TrainStopsBeforeMlflow(unittest.TestCase):
         code, out = self.run_main(df, min_clicks=20)
         self.assertEqual(code, Q.EXIT_CODE)
         self.assertIn("clean.actions", out)
+
+    def test_partial_click_drop_fails_before_low_click_skip(self):
+        """valid 3,000행 이상에 클릭 비율 0.3%(9건)는 클릭 부족(99, skip)이 아니라 97이다."""
+        df = frame(n=4000, valid=3000, ctr=0.003)
+        code, out = self.run_main(df, min_clicks=20)
+        self.assertEqual(code, Q.EXIT_CODE)
+        self.assertIn("클릭 로그 일부", out)
 
     def test_low_but_nonzero_clicks_still_skip(self):
         df = frame(n=200, valid=80, ctr=0.05)   # valid 클릭 4건: 정상적인 저트래픽

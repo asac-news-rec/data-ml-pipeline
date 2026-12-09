@@ -1,7 +1,10 @@
 """[파이프라인 구간: 학습 데이터 → 모델 학습] 학습 전에 training set이 평소 모양인지 검사한다.
 
 training/train_lgbm.py가 parquet을 읽은 직후 부른다. 두 단계다.
-  1. collection_stopped: 클릭 부족 검사(99, skip)보다 먼저. valid 구간 impression·클릭이 0건이면 수집 중단이다.
+  0. config_mismatch: training/build_training_set.py가 BigQuery 조회 전에 본다. 기준값은 가상 독자 포함 기준이라,
+     train_include_simulator가 그와 다르면 기준이 맞지 않는다는 이유로 바로 멈춘다.
+  1. collection_stopped: 클릭 부족 검사(99, skip)보다 먼저. valid 구간 impression·클릭이 0건이면 수집 중단,
+     valid impression은 평소만큼 있는데 클릭 비율이 하한보다 낮으면 클릭 로그 일부 끊김이다.
      training/build_training_set.py도 training set을 만들기 전에 같은 함수로 본다.
   2. check: 클릭 부족 검사 뒤, 학습 전. 기준을 하나라도 벗어나면 DataQualityError를 낸다.
 둘 다 학습 Pod가 종료 코드 97(EXIT_CODE)로 끝난다. MLflow 등록도 champion 교체도 일어나지 않고,
@@ -46,26 +49,48 @@ class Limits:
 
 
 EXIT_CODE = 97   # 데이터 품질 실패. dags/train_pctr.py의 NO_RETRY_EXIT_CODES와 같아야 한다
+# Limits 기준값을 잰 설정. 실제 독자만 쓰면(false) 12/7~12/9 실행이 valid 클릭 0·1·20건이라 97·99·99로 갈린다
+# (training/README.md). 기준이 맞지 않는 상태로 돌지 않게, 다르면 BigQuery 조회 전에 멈춘다.
+BASELINE_INCLUDE_SIMULATOR = True
+# 상류가 늦기만 했을 때 할 일. 97 실패 문구 끝에 붙인다.
+UPSTREAM_LATE = ("상류(load_raw·clean_events)가 늦기만 했다면 데이터가 들어온 뒤 train_pctr task를 downstream 포함으로 Clear해 같은 학습 창으로 다시 돌린다")
 
 
 class DataQualityError(RuntimeError):
     """training set이 기준을 벗어났다. 학습을 멈춘다."""
 
 
-def collection_stopped(df: pd.DataFrame) -> str | None:
+def config_mismatch(include_simulator: bool) -> str | None:
+    """train_include_simulator가 Limits 기준값을 잰 설정과 다르면 이유를, 같으면 None을 돌려준다."""
+    if include_simulator == BASELINE_INCLUDE_SIMULATOR:
+        return None
+    want = str(BASELINE_INCLUDE_SIMULATOR).lower()
+    return (f"train_include_simulator={str(include_simulator).lower()}인데 품질 기준(training/data_quality.py Limits)은 "
+            f"{want} 기준이다. Airflow Variable train_include_simulator를 {want}로 되돌리거나, "
+            "그 설정으로 기준을 다시 재서 Limits와 BASELINE_INCLUDE_SIMULATOR를 고친다")
+
+
+def collection_stopped(df: pd.DataFrame, limits: Limits | None = None) -> str | None:
     """로그 수집이 멈췄으면 이유를, 아니면 None을 돌려준다.
 
     valid 구간(최근 24시간)에 impression이 없거나 클릭이 0건이면 멈춘 것으로 본다.
-    클릭이 조금이라도 있으면 정상적인 저트래픽으로 보고 None이다(클릭 부족은 호출하는 쪽이 99로 skip한다).
+    valid impression이 평소만큼(min_valid_rows 이상) 있는데 클릭 비율이 min_ctr보다 낮아도 멈춘 것으로 본다
+    (클릭 로그 일부 끊김). 이것을 99 앞에서 보지 않으면 valid 클릭 1~19건일 때 99(skip)로 조용히 넘어간다.
+    impression도 적고 클릭도 조금 있으면 정상적인 저트래픽으로 보고 None이다(클릭 부족은 호출하는 쪽이 99로 skip한다).
     train 구간만 클릭이 0건이면 None이다. 최근 로그는 들어오고 있다(예: 서비스를 막 시작함).
     """
+    limits = limits or Limits()
     valid = df["split"] == "valid"
     if not valid.any():
-        return "valid 구간(최근 24시간) impression이 0건이다. clean.served 적재가 멈췄는지 본다"
+        return f"valid 구간(최근 24시간) impression이 0건이다. clean.served 적재가 멈췄는지 본다. {UPSTREAM_LATE}"
+    rows = int(valid.sum())
     clicks = int(pd.to_numeric(df.loc[valid, "label"], errors="coerce").fillna(0).sum())
     if clicks == 0:
-        return (f"valid 구간(최근 24시간) impression {int(valid.sum()):,}건에 클릭이 0건이다. "
-                "clean.actions 적재가 멈췄는지 본다")
+        return (f"valid 구간(최근 24시간) impression {rows:,}건에 클릭이 0건이다. "
+                f"clean.actions 적재가 멈췄는지 본다. {UPSTREAM_LATE}")
+    if rows >= limits.min_valid_rows and clicks / rows < limits.min_ctr:
+        return (f"valid 구간(최근 24시간) impression {rows:,}건에 클릭 {clicks:,}건(클릭 비율 {clicks / rows:.4f})으로 "
+                f"하한 {limits.min_ctr}보다 낮다. 클릭 로그 일부가 끊겼는지(clean.actions) 본다")
     return None
 
 

@@ -19,7 +19,7 @@ uv run --frozen --extra train python training/train_lgbm.py \
 - sampling 때문에 커진 확률은 `calib`으로 보정한다(Platt scaling). 보정값은 모델의 leaf 값에 넣어서 `predict()`가 보정된 pctr을 낸다.
 - early stopping도 `calib`으로 하고, 최종 점수는 `valid`로만 잰다.
 - `fit`·`calib`·`valid` 중 하나라도 클릭이 20건(`--min-clicks`)보다 적으면 학습하지 않고 종료 코드 99로 끝난다.
-  단, `valid`에 impression이나 클릭이 0건이면 정상적인 저트래픽이 아니라 수집 중단으로 보고 종료 코드 97로 실패한다(아래 「학습 전 데이터 품질 검사」).
+  단, `valid`에 impression이나 클릭이 0건이거나, `valid` impression이 3,000건 이상인데 클릭 비율이 1%보다 낮으면 정상적인 저트래픽이 아니라 수집 중단으로 보고 종료 코드 97로 실패한다(아래 「학습 전 데이터 품질 검사」).
 - cold `u_emb`는 NaN으로 두고 LightGBM의 결측 처리에 맡긴다.
 
 ## MLflow (선택)
@@ -53,8 +53,8 @@ MLflow 서버는 클러스터 안에서만 접근된다. 로컬에서는 `MLFLOW
 |---|---|---|
 | 0 | champion을 바꿨다 | 추론 서버 재시작 |
 | 98 | 새 모델이 더 낫지 않다 | skipped |
-| 99 | 클릭이 부족하다(valid 클릭은 1건 이상) | skipped |
-| 97 | 데이터 품질 실패: 수집 중단 또는 품질 기준 위반(아래) | 재시도 없이 failed, Slack 알림. champion 그대로 |
+| 99 | 클릭이 부족하다(valid 클릭 1건 이상이고, valid impression이 3,000건 미만이거나 클릭 비율 1% 이상) | skipped |
+| 97 | 데이터 품질 실패: 설정 불일치, 수집 중단 또는 품질 기준 위반(아래) | 재시도 없이 failed, Slack 알림. champion 그대로 |
 | 1 | 그 밖의 오류(BigQuery·Feast·MLflow 등) | retries(2번) 뒤 failed, Slack 알림. champion 그대로 |
 
 가상 독자 로그(`model_version='simulator'`)는 기본으로 뺀다. `train_include_simulator=true`일 때만 넣고, 넣은 행 수를 MLflow `simulated_rows`에 남긴다.
@@ -114,15 +114,20 @@ GROUP BY 1, 2 ORDER BY 1, 2
 
 ### 학습 전 데이터 품질 검사 (`training/data_quality.py`)
 
-두 단계로 본다. 둘 다 이유를 `데이터 품질 실패: ...` 줄로 남기고 종료 코드 97로 끝난다.
+세 단계로 본다. 모두 이유를 `데이터 품질 실패: ...` 줄로 남기고 종료 코드 97로 끝난다.
 
+0. 설정 불일치(`config_mismatch`): `build_training_set.py`가 BigQuery 조회 전에 본다. 아래 기준값은 `train_include_simulator=true`로 잰 값이라(`BASELINE_INCLUDE_SIMULATOR = True`), Variable이 지워지거나 `false`가 되면 기준이 맞지 않는다는 이유로 바로 멈춘다(BigQuery·Feast 조회 없음, Slack 하루 1번).
+   이 검사가 없으면 `false`일 때 결과가 날마다 갈린다. 운영 BigQuery로 실제 독자만 다시 재 보니 12/7·12/8·12/9 실행의 valid 클릭이 0·1·20건이라 97(「clean.actions 적재가 멈췄는지 본다」라는 틀린 이유)·99(알림 없는 skip)·99로 끝났다.
 1. 수집 중단(`collection_stopped`): 클릭 부족 검사(99)보다 먼저 본다. `build_training_set.py`(Feast 조회 전)와 `train_lgbm.py`가 같은 함수를 쓴다.
    valid 구간(최근 24시간)에 impression이 0건이면 `clean.served` 적재, 클릭이 0건이면 `clean.actions` 적재가 멈춘 것으로 본다.
-   클릭이 1건이라도 있으면 정상적인 저트래픽이라 기존대로 99(skip)다. train 구간만 클릭이 0건이어도 99다(최근 로그는 들어오고 있다).
+   valid impression이 평소만큼(`min_valid_rows` 3,000건 이상) 있는데 클릭 비율이 `min_ctr`(1%)보다 낮으면 클릭 로그 일부가 끊긴 것으로 본다. 이 검사가 99 뒤에만 있으면 valid 클릭이 1~19건일 때 99(skip)로 알림 없이 넘어간다.
+   impression도 적고 클릭이 1건이라도 있으면 정상적인 저트래픽이라 기존대로 99(skip)다. train 구간만 클릭이 0건이어도 99다(최근 로그는 들어오고 있다).
 2. 품질 기준(`check`): 클릭 부족 검사(99)를 통과한 뒤, 학습 전에 아래 표 기준을 본다. 하나라도 벗어나면 `DataQualityError`로 멈춘다.
 
 - `dags/train_pctr.py`의 `TrainPodOperator`가 종료 코드 97을 `AirflowFailException`으로 바꾼다. 같은 데이터라 다시 돌려도 같으므로 `retries=2`가 남아도 재시도하지 않고(BigQuery·Feast 조회를 반복하지 않는다) 바로 failed가 되고 Slack 알림이 한 번 간다.
 - `train_result`는 upstream_failed가 되어 DAG run이 failed로 남는다.
+- `TrainPodOperator`는 `remote_pod`가 없거나 학습 컨테이너에 `terminated`가 없으면(노드 유실 등) 종료 코드를 알 수 없어 `학습 Pod 종료 코드를 읽지 못했다` 경고를 남기고 일반 실패로 retries를 따른다. provider의 `skip_on_exit_code`(98·99)도 같은 값을 읽으므로 같은 조건이다. 이 경로로 빠지면 시도 횟수가 2 이상이고 각 시도 로그에 `데이터 품질 실패:` 줄이 반복된다.
+- 상류(`load_raw`·`clean_events`)가 늦기만 해서 02:30 KST 실행에 valid 구간이 비었으면 그날 run은 97로 failed가 되고 Slack 알림이 간다. 데이터가 들어온 뒤 Airflow 화면에서 `train_pctr` task를 downstream 포함으로 Clear하면 같은 logical date(같은 `TRAIN_END`)로 다시 돈다. 아무도 Clear하지 않으면 다음 날 02:30 실행이 그 데이터까지 넣어 학습한다(champion 갱신이 하루 늦어진다).
 - 학습·MLflow 등록 전에 멈추므로 champion은 바뀌지 않는다. `restart_inference_server`는 champion과 서빙 버전이 같아 skip한다.
 - 통과하면 측정값을 `데이터 품질: ...` 줄과 MLflow param `dq_*`로 남긴다.
 - 로컬 가짜 로그 실험은 `--skip-quality-check`로 건너뛴다. 운영 DAG는 쓰지 않는다.
@@ -158,7 +163,7 @@ GROUP BY 1, 2 ORDER BY 1, 2
 | 12/8 | 64,523 | 7,554 | 2,581 | 219 | 2,448 | 4.10% | 3.27% | 14.77% | 0.05% |
 
 ⚠️ 기준은 가상 독자를 넣는 지금 설정(`train_include_simulator=true`, 행의 92 ~ 99%가 가상 독자) 기준이다.
-실제 독자만 쓰면 클릭 비율이 0.16 ~ 0.63%라 클릭 비율 하한(1%)에 걸린다. 그 설정으로 바꿀 때는 `training/data_quality.py`의 `Limits`를 같이 고친다.
+실제 독자만 쓰면 클릭 비율이 0.16 ~ 0.63%라 클릭 비율 하한(1%)에 걸린다. 그 설정으로 바꿀 때는 `training/data_quality.py`의 `Limits`와 `BASELINE_INCLUDE_SIMULATOR`를 같이 고친다(안 고치면 위 0단계에서 97로 멈춘다).
 기준은 데이터가 쌓이면 다시 잰다(학습 창이 14일을 다 채우면 행 수가 약 10만 행에서 멈춘다).
 
 ### 실패 알림 (Slack)
