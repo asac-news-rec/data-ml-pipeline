@@ -71,6 +71,7 @@ uv run --frozen --extra serving python -c "import json; from serving.app import 
 - arm 모델은 `MODEL_URI`(`models:/pctr@champion`)의 등록 이름에 arm의 alias를 붙여 읽는다(`models:/pctr@challenger`).
 - 첫 arm(control) 모델을 못 읽으면 서버는 뜨지 않는다. MLflow 장애도 시작을 멈춘다.
 - 다른 arm은 alias가 MLflow에 없거나 피처 열이 달라 못 읽으면 첫 arm 모델로 점수를 내고 **실험 전체를 끈다**(경고 로그). 첫 배포처럼 `challenger` alias가 아직 없을 때가 이 경우다.
+- arm마다 alias를 따로 조회하므로, 그 사이에 `train_lgbm`이 alias를 옮기면 `champion`과 `challenger`가 같은 버전을 가리킬 수 있다. 이때도 두 arm 점수가 같으므로 실험 전체를 끈다(`fallback_arms`, 경고 로그). `train_pctr`가 재시작하면 다시 읽는다.
 - 실험을 끈 동안 응답 `ab_arm`과 저장 목록의 arm은 모두 null이다. 두 arm이 같은 모델이라 arm별 집계에 넣으면 차이가 희석되기 때문이다. 대체한 arm만 null로 두면 남은 arm과 비교할 대상이 없어서 전체를 끈다.
 - 상태는 `/v1/model`의 `ab_enabled`, `disabled_reason`, `fallback_arms`로 본다. `challenger`가 생기면 `train_pctr`가 추론 서버를 재시작하고, 재시작 뒤 실험이 켜진다.
 - 응답 `ab_arm`은 독자의 arm, `model_version`은 실제로 점수를 낸 모델이다. 모델별 CTR은 반환 기록의 `model_version`으로 집계한다.

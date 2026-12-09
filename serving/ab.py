@@ -62,7 +62,7 @@ class Router:
 
     다음 경우는 실험을 끈 상태다. pick()은 arm=None(실험 미참여)과 첫 arm 모델을 돌려준다.
     - pinned: MODEL_URI 버전 고정 롤백
-    - fallback_arms: alias가 없거나 피처 열이 달라 첫 arm 모델로 대체한 arm. 한 arm만 null로 두면 그 arm의 독자만
+    - fallback_arms: alias가 없거나, 피처 열이 다르거나, 첫 arm과 같은 버전이라 첫 arm 모델로 대체한 arm. 한 arm만 null로 두면 그 arm의 독자만
       빠져 남은 arm과 비교할 대상이 없다. 그래서 하나라도 대체하면 실험 전체를 끈다.
     """
 
@@ -83,7 +83,7 @@ class Router:
         if self.pinned:
             return f"MODEL_URI 버전 고정({self.pinned})"
         if self.fallback_arms:
-            return f"arm {', '.join(self.fallback_arms)} 모델을 못 읽어 첫 arm 모델로 대체"
+            return f"arm {', '.join(self.fallback_arms)} 모델을 못 읽었거나 첫 arm과 같은 버전이라 첫 arm 모델로 대체"
         return None
 
     def pick(self, reader_id: str):
@@ -125,6 +125,8 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
       실험을 끈다(fallback_arms, pick()이 arm=None). 첫 배포처럼 challenger가 아직 없을 때가 이 경우다.
       challenger 하나 때문에 champion 배포까지 막히지 않게 하려는 것이다(피처를 바꿔 champion만 새 열 모델로 옮긴 경우).
       응답 ab_arm이 null이라 arm별 집계에서 빠지고, model_version에는 실제 모델이 실린다.
+    - 다른 alias가 같은 버전을 가리키면(arm별 alias 조회 사이에 train_lgbm이 alias를 옮김) 두 arm 점수가 같으므로
+      위와 같이 실험을 끈다. 같은 alias를 쓰는 arm(설정상 A/A)은 그대로 둔다.
     - MLflow 장애처럼 그 밖의 실패는 숨기지 않고 시작을 멈춘다(쿠버네티스가 다시 띄운다).
     """
     config = config or load_config()
@@ -134,7 +136,7 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
         model.load()
         return Router(config, {arm.name: model for arm in config.arms})
 
-    name, by_alias, models, failed = model_name(base), {}, {}, set()
+    name, by_alias, failed = model_name(base), {}, set()
     first = config.arms[0]
     if uri_alias(base) != first.alias:
         logger.warning("MODEL_URI=%s가 models:/%s@%s가 아니다. A/B를 끄고 모든 arm이 이 모델로 점수를 낸다",
@@ -156,6 +158,17 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
                 model = by_alias[first.alias]
                 failed.add(arm.alias)
             by_alias[arm.alias] = model
-        models[arm.name] = by_alias[arm.alias]
+    # alias는 arm마다 따로 조회한다(serving/model.py Model._resolve). 두 조회 사이에 train_lgbm이 alias를 옮기면
+    # (champion v6을 읽은 직후 champion=v7·challenger=v6) 다른 alias가 같은 버전을 가리켜 두 arm 점수가 같아진다.
+    # 그대로 실험을 켜면 그 노출이 arm별 집계에 섞이므로 대체한 arm처럼 실험을 끈다. train_pctr 재시작 뒤 다시 읽는다.
+    control = by_alias[first.alias]
+    for arm in config.arms[1:]:
+        model = by_alias[arm.alias]
+        if arm.alias != first.alias and arm.alias not in failed and model.version == control.version:
+            logger.warning("%s@%s와 %s@%s가 같은 버전 %s다(alias를 읽는 사이에 옮겨짐). A/B를 끈다(ab_arm=null)",
+                           name, arm.alias, name, first.alias, control.version)
+            by_alias[arm.alias] = control
+            failed.add(arm.alias)
+    models = {arm.name: by_alias[arm.alias] for arm in config.arms}
     fallback = tuple(arm.name for arm in config.arms if arm.alias in failed)
     return Router(config, models, fallback_arms=fallback)

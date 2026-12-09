@@ -139,12 +139,27 @@ class LoadRouter(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.load(factory(missing=("champion",), error=RuntimeError("feature 순서가 다르다")))
 
+    def test_aliases_moved_to_same_version_turn_experiment_off(self):
+        """두 alias 조회 사이에 train_lgbm이 alias를 옮겨 champion·challenger가 같은 버전(pctr@6)이면 실험을 끈다."""
+        def make(uri=None):
+            model = FakeModel(uri)
+            model.load = lambda: setattr(model, "version", "pctr@6")
+            return model
+
+        with self.assertLogs("uvicorn.error", "WARNING") as logs:
+            router = self.load(make)
+        self.assertIn("같은 버전 pctr@6", logs.output[0])
+        self.assertIs(router.models["treatment"], router.models["control"])
+        self.assert_experiment_off(router)
+        self.assertIn("같은 버전", router.disabled_reason)
+
     def test_same_alias_loads_once(self):
         self.config = ab.load_config(write(ARMS.replace("alias: challenger", "alias: champion")))
         make = factory()
         router = self.load(make)
         self.assertEqual(FakeModel.loads, ["models:/pctr@champion"])
         self.assertIs(router.models["treatment"], router.models["control"])
+        self.assertIsNone(router.disabled_reason)   # 설정에서 같은 alias(A/A)를 고른 것은 끄지 않는다
 
     def test_without_model_uri_all_arms_share_one_model(self):
         router = self.load(factory(), model_uri="")
