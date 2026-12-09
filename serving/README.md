@@ -45,7 +45,7 @@ docker build -f serving/Dockerfile -t <registry>/inference-server:<커밋 SHA 7�
 ## 추천 후보 목록
 
 `POST /v1/recommend`의 후보는 매시 `feast_materialize` DAG의 `export_candidates`가 쓰는 `candidates.json`이다(최근 7일 기사, 최신순).
-추천 서버는 이 파일을 5분마다 다시 읽는다. 위치는 `CANDIDATES_PATH`로 정하고, 없으면 `FEAST_REGISTRY_PATH`와 같은 폴더의
+추천 서버는 이 파일을 5분마다 요청 밖에서 다시 읽는다(아래 「GCS 읽기는 요청 밖에서」). 위치는 `CANDIDATES_PATH`로 정하고, 없으면 `FEAST_REGISTRY_PATH`와 같은 폴더의
 `candidates.json`을 읽는다. 정렬한 목록은 `VALKEY_HOST`의 `rec:list:*` 키에 30분 둔다(`VALKEY_HOST`가 없으면 메모리).
 
 | 환경변수 | 기본값 | 정하는 것 |
@@ -54,6 +54,28 @@ docker build -f serving/Dockerfile -t <registry>/inference-server:<커밋 SHA 7�
 | `CANDIDATE_LIMIT` | 200 | 한 번에 점수를 매길 최신 기사 수 |
 | `CANDIDATES_REFRESH_S` | 300 | 후보 목록을 다시 읽는 간격(초) |
 | `RANKED_LIST_TTL_S` | 1800 | 커서가 유효한 시간(초) |
+
+## GCS 읽기는 요청 밖에서
+
+요청은 메모리에 있는 후보 목록(`app.state.pool`)과 Feast store(`app.state.store`)만 쓰고 GCS를 부르지 않는다.
+GCS에서 다시 읽는 일은 `serving/refresh.py`의 백그라운드 작업 2개가 `asyncio.to_thread`로 이벤트 루프 밖 스레드에서 한다.
+
+| 읽는 것 | 시작할 때 | 다시 읽기 | 반영까지 최대 | 실패하면 |
+|---|---|---|---|---|
+| 후보 목록 `candidates.json` | `lifespan`에서 한 번 | `CANDIDATES_REFRESH_S`(300)초마다 `CandidatePool.load()` | 300초 | 이전 목록을 쓰고 `REFRESH_RETRY_S`(30)초 뒤 다시 읽는다 |
+| Feast registry `registry.pb` | `lifespan`에서 한 번 | `FEAST_REGISTRY_REFRESH_S`(600)초마다 새 `FeatureStore`를 만들어 registry를 읽은 뒤 `app.state.store`를 바꿔 끼운다 | 600초 | 쓰던 store를 그대로 두고 `REFRESH_RETRY_S`초 뒤 다시 읽는다 |
+
+- 후보 목록을 시작할 때 못 읽어도 서버는 뜬다. 읽기 전까지 `/v1/recommend`는 503 `inference failed`이고, `REFRESH_RETRY_S`초마다 다시 읽는다.
+- registry를 시작할 때 못 읽으면 프로세스가 끝나고 쿠버네티스가 다시 띄운다.
+- `serving/app.py` `load_store()`는 서빙 store만 registry `cache_ttl_seconds`를 0(만료 없음)으로 바꾼다. Feast 0.68 기본값 600초면 만료된 뒤 첫 요청이 그 안에서 registry를 다시 받는다. `feature_store.gcp.yaml`은 Airflow materialize·학습도 쓰므로 고치지 않는다.
+- Feast 0.68 파일 registry(`feast.infra.registry.registry.Registry`)는 `cache_mode: thread`를 줘도 백그라운드 갱신을 하지 않는다. 쓰던 store의 `refresh_registry()`는 registry 잠금을 잡은 채 GCS를 읽어 그동안 요청이 기다린다. 그래서 새 store로 바꿔 끼운다.
+- `serving/features.py` `fetch_online()`은 `get_feature_service(SERVICE, allow_cache=True)`로 부른다. Feast 기본값 `allow_cache=False`는 부를 때마다 registry를 GCS에서 새로 받는다(bucket 조회·존재 확인·다운로드 3번).
+- 서버가 끝나면 작업 2개를 취소한다.
+
+| 환경변수 | 기본값 | 정하는 것 |
+|---|---|---|
+| `FEAST_REGISTRY_REFRESH_S` | 600 | Feast registry를 다시 읽는 간격(초) |
+| `REFRESH_RETRY_S` | 30 | 다시 읽기에 실패했을 때 다음 시도까지(초) |
 
 ## API 명세
 
@@ -90,4 +112,4 @@ curl -X POST localhost:8080/v1/rank -H 'content-type: application/json' -d '{
 - `features_as_of`는 온라인 store의 피처 기준 시각을 읽을 수 있게 되면 바꾼다. 지금은 `request_time`으로 둔다.
 - `context.device`는 현재 피처에 없어서 받기만 하고 쓰지 않는다. `/v1/recommend`에는 없다.
 - OpenAPI에는 WAS가 부르는 `/v1/recommend`만 나온다. `/healthz`·`/readyz`·`/v1/model`·`/v1/rank`는 운영·확인용이라 숨겼다.
-- 시작할 때 모델이나 Feast 정의를 못 읽으면 프로세스가 끝난다. 쿠버네티스가 다시 띄우므로 MLflow·GCS가 잠깐 안 돼도 손으로 Pod를 지우지 않아도 된다.
+- 시작할 때 모델이나 Feast 정의(registry)를 못 읽으면 프로세스가 끝난다. 쿠버네티스가 다시 띄우므로 MLflow·GCS가 잠깐 안 돼도 손으로 Pod를 지우지 않아도 된다.

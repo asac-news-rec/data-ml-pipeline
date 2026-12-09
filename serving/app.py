@@ -13,6 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from feast import FeatureStore
+from feast.repo_config import load_repo_config
 from pydantic import BaseModel, Field, field_validator
 
 from . import examples
@@ -20,6 +21,7 @@ from .features import ARTICLE_ID, fetch_online, missing_flags, to_matrix
 from .model import Model, check_scores
 from .recommend import (CandidatePool, CursorError, decode_cursor, load_ranking, make_lists, page,
                         save_ranking)
+from .refresh import running
 
 ROOT = Path(__file__).resolve().parents[1]
 # /v1/recommend가 점수를 낼 때 모든 후보에 넣는 position 피처 값. 응답·반환 기록의 position은 정렬 뒤 순번이다.
@@ -142,7 +144,12 @@ class RankResponse(BaseModel):
 def load_store() -> FeatureStore:
     repo = Path(os.environ.get("FEAST_REPO_PATH", ROOT / "features/feast/feature_repo"))
     fs_yaml = os.environ.get("FEAST_FS_YAML", "feature_store.gcp.yaml")
-    return FeatureStore(repo_path=str(repo), fs_yaml_file=str(repo / fs_yaml))
+    config = load_repo_config(repo, repo / fs_yaml)
+    # registry 캐시를 만료시키지 않는다(0 = 무기한). 만료되면 그 요청 안에서 GCS를 다시 읽는다(Feast 기본 600초).
+    # 다시 읽기는 serving/refresh.py가 요청 밖에서 새 store로 바꿔 끼운다. yaml은 Airflow materialize·학습과 같이 쓰므로
+    # 서빙에서만 여기서 바꾼다.
+    config.registry.cache_ttl_seconds = 0
+    return FeatureStore(repo_path=str(repo), config=config)
 
 
 @asynccontextmanager
@@ -163,7 +170,9 @@ async def lifespan(app: FastAPI):
         # 프로세스를 끝내 재시작에 맡긴다. 원인은 로그에만 남긴다.
         logger.exception("추론 서버 준비 실패")
         raise
-    yield
+    # 후보 목록·Feast registry는 요청 밖 백그라운드 작업이 다시 읽는다(serving/refresh.py). 종료 때 작업을 취소한다.
+    async with running(app, load_store, logger):
+        yield
 
 
 DESCRIPTION = """뉴스 WAS가 추천순 피드를 만들 때 부르는 API. WAS는 `POST /v1/recommend` 하나만 부른다.
@@ -288,7 +297,6 @@ def recommend(request: RecommendRequest = Body(openapi_examples=examples.RECOMME
             RecommendItem(article_id=a, score=s, position=p) for p, a, s in items])
 
     try:
-        app.state.pool.refresh(logger)
         candidates = app.state.pool.pick(request.category, request.subcategory)
         ranked: list[tuple[str, float]] = []
         if candidates:

@@ -8,7 +8,6 @@ import binascii
 import json
 import os
 import secrets
-import threading
 import time
 from pathlib import Path
 
@@ -40,7 +39,10 @@ def default_path() -> str:
 
 
 class CandidatePool:
-    """GCS의 후보 JSON을 메모리에 두고 REFRESH_S초마다 다시 읽는다. 다시 읽기에 실패하면 이전 목록을 쓴다."""
+    """GCS의 후보 JSON을 메모리에 둔다. 요청은 pick()으로 메모리의 목록만 읽고 GCS를 부르지 않는다.
+
+    다시 읽기(load)는 serving/refresh.py의 백그라운드 작업이 REFRESH_S초마다 요청 밖에서 한다.
+    load가 실패하면 목록을 바꾸지 않으므로 이전 목록을 계속 쓴다."""
 
     def __init__(self, path: str | None = None, reader=read_text, clock=time.monotonic):
         self.path = path or default_path()
@@ -49,29 +51,17 @@ class CandidatePool:
         self.articles: list[dict] = []
         self.generated_at: str | None = None
         self.loaded_at: float | None = None
-        self.lock = threading.Lock()
 
     def load(self) -> None:
         data = json.loads(self.reader(self.path))
         articles = sorted(data["articles"], key=lambda a: (a["published_at"], a["article_id"]), reverse=True)
+        # 다 만든 목록을 한 번에 바꿔 끼운다. pick()은 self.articles를 한 번만 읽으므로 반쯤 바뀐 목록을 보지 않는다.
         self.articles, self.generated_at, self.loaded_at = articles, data.get("generated_at"), self.clock()
 
-    def refresh(self, logger) -> None:
-        if self.loaded_at is not None and self.clock() - self.loaded_at < REFRESH_S:
-            return
-        with self.lock:
-            if self.loaded_at is not None and self.clock() - self.loaded_at < REFRESH_S:
-                return
-            try:
-                self.load()
-            except Exception:
-                if self.loaded_at is None:
-                    raise
-                self.loaded_at = self.clock()   # 실패해도 REFRESH_S 동안은 다시 시도하지 않는다
-                logger.exception("후보 목록 다시 읽기 실패. 이전 목록을 쓴다")
-
     def pick(self, category: str | None, subcategory: str | None, limit: int = CANDIDATE_LIMIT) -> list[str]:
-        """조건에 맞는 최신 기사 limit개. 발행 시각이 같으면 article_id 역순."""
+        """조건에 맞는 최신 기사 limit개. 발행 시각이 같으면 article_id 역순. 한 번도 못 읽었으면 RuntimeError."""
+        if self.loaded_at is None:
+            raise RuntimeError("후보 목록을 아직 읽지 못했다")
         out = []
         for article in self.articles:
             if category is not None and article.get("category") != category:
