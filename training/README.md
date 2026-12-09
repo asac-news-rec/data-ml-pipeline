@@ -70,7 +70,7 @@ GCP_PROJECT_ID=final-project-513508 python training/excluded_readers.py \
   --reason "12/1 부하 시험(infra #91)" k6-...-exclusions-v2.json
 ```
 
-같은 독자는 다시 넣지 않고 처음 reason을 남긴다. 예외로, 이미 있는 독자를 `--reason "수집기 ..."`로 다시 등록하면 reason만 `수집기 ... (이전: <옛 reason>)`으로 바꾼다(부하 시험 독자를 나중에 수집기로 쓰는 경우). 표가 없으면 만든다. 학습 쿼리는 이 표를 읽으므로, 처음 배포 전에 한 번 만들어 둬야 한다.
+같은 독자는 다시 넣지 않고 처음 reason을 남긴다. 예외로, 이미 있는 독자를 `--reason "수집기 ..."`로 다시 등록하면 reason만 `수집기 ... (이전: <옛 reason>)`으로 바꾼다(부하 시험 독자를 나중에 수집기로 쓰는 경우. 이때 그 독자의 과거 노출도 모델별 CTR 표에서 `collector`로 바뀐다. 아래 `clicks` 확정 시점 문단 참고). 표가 없으면 만든다. 학습 쿼리는 이 표를 읽으므로, 처음 배포 전에 한 번 만들어 둬야 한다.
 
 ⚠️ 수집기 독자는 **수집을 시작하기 전에** 이 표에 등록한다. 이때 `--reason`은 **`수집기`로 시작**한다(예: `--reason "수집기 12/9 관심사 독자(frontend #75)"`). 학습은 reason과 상관없이 모두 빼지만, 아래 모델별 CTR 표는 이 규칙으로 수집기 독자를 `collector`로 센다. 수집기 조건(`source='simulator'` action)은 action이 한 번도 없는 독자(노출만 받고 action 전송 실패)를 잡지 못한다. 그런 독자의 노출은 label=0으로 학습에 들어간다. 목록 파일의 `reader_ids`가 비어 있으면(실패한 시험) 아무것도 쓰지 않고 끝난다.
 
@@ -138,7 +138,7 @@ GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --dry-run  # �
 
 결과 열은 `date`, `segment`, `model_version`, `impressions`, `clicks`, `ctr`, `readers`(그 날 노출을 받은 독자 수)다.
 
-`clicks`는 노출 날짜부터 `--end-date` 다음 날(KST)까지 일어난 `article_open`만 센다. 로깅 서버는 받은 시각 앞 24시간 안의 `event_time`을 받으므로(frontend `logging_service/schema.py` `timestamp()`), `--end-date` 다다음 날 0시(KST)가 지나고 `clean_events`가 따라잡기(매시 실행, lookback 3시간) 전까지는 어느 날 행이든 `clicks`가 늘어날 수 있다(마지막 날 행이 가장 크게). 그 뒤 같은 인자로 다시 돌리면 값이 같다.
+`clicks`는 노출 날짜부터 `--end-date` 다음 날(KST)까지 일어난 `article_open`만 센다. 로깅 서버는 받은 시각 앞 24시간 안의 `event_time`을 받으므로(frontend `logging_service/schema.py` `timestamp()`), 클릭을 보는 마지막 날(`--end-date`+1일, `@action_last_date`) 23:59 클릭은 그다음 날(`--end-date`+2일) 23:59까지 들어올 수 있다. 그래서 `--end-date`+2일이 끝나고(`--end-date`+3일 0시 KST) `clean_events`가 따라잡기(매시 실행, lookback 3시간) 전까지는 어느 날 행이든 `clicks`가 늘어날 수 있다(마지막 날 행이 가장 크게). 예: `--end-date 2026-12-07`은 12/8 클릭까지 세고, 12/10 0시 KST 뒤 `clean_events`가 따라잡으면 더 바뀌지 않는다. 그 뒤 같은 인자로 다시 돌리면 값이 같다. 단, `clean.excluded_readers`가 그대로일 때만 그렇다. 독자를 새로 등록하면 그 독자의 과거 노출이 `real`에서 빠진다. 부하 시험 등으로 등록된 독자를 `--reason "수집기 ..."`로 다시 등록하면 수집기 여부가 독자 단위라서 그 독자의 **과거 노출 전부**(수집기로 쓰기 전 부하 시험 노출 포함)가 `collector` 행으로 새로 들어간다. 그래서 부하 시험에 쓴 독자 ID는 되도록 수집기로 다시 쓰지 않는다. 12/8 기준 reason이 `수집기`로 시작하는 행은 없어 지금 리포트에는 영향이 없다.
 
 ⚠️ 이 표는 **모델 버전별 관측 CTR**이다. A/B 효과가 아니다. 지금은 독자를 무작위로 나눈 기록(`ab_arm`)이 `clean.served`에 없다. 그래서 같은 날 두 `model_version`이 보여도 champion이 바뀐 시각 앞뒤의 노출이라 시간대와 독자가 다르다. `ab_arm`이 기록되기 전에는 두 행의 CTR 차이를 모델 효과로 해석하지 않는다.
 
