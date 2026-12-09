@@ -274,7 +274,10 @@ def main() -> None:
         print("HPO: " + ", ".join(f"{k} {v}" for k, v in summary.items()))
         summary |= {f"default_{k}": v for k, v in metrics.items()}
         if tuned is None:
-            print("HPO: 끝난 trial이 없어 기본 파라미터 모델을 그대로 쓴다")
+            all_failed = summary["hpo_failed"] == summary["hpo_trials"] > 0
+            why = "모든 trial이 예외로 실패" if all_failed else "제한 시간 등"
+            print(f"HPO: 끝난 trial이 없어({why}, failed {summary['hpo_failed']}/{summary['hpo_trials']}) "
+                  "기본 파라미터 모델을 그대로 쓴다")
         else:
             params = tuned
             model, final, a, b = fit_and_calibrate(params, **data)

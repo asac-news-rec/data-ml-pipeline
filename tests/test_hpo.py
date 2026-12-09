@@ -1,4 +1,6 @@
 """HPO: Optuna 탐색이 train 안(fit·calib)만 쓰고, 끌 수 있고, 기본 파라미터를 0번 trial로 돌리는지."""
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
@@ -82,9 +84,11 @@ class Tune(unittest.TestCase):
                 raise RuntimeError("trial 1 실패")
             return real(trial)
 
-        with mock.patch.object(hpo, "suggest", flaky):
+        err = io.StringIO()
+        with mock.patch.object(hpo, "suggest", flaky), contextlib.redirect_stderr(err):
             params, summary = hpo.tune(BASE, x[:1000], y[:1000], x[1000:], y[1000:], rounds=20,
                                        early_stopping=5, trials=4, timeout_s=60, seed=1)
+        self.assertNotIn("HPO ERROR", err.getvalue())   # 일부만 실패하면 ERROR가 아니다
         self.assertEqual((summary["hpo_trials"], summary["hpo_failed"]), (4, 1))
         self.assertEqual(summary["hpo_complete"] + summary["hpo_pruned"], 3)
         self.assertIsNotNone(params)
@@ -96,9 +100,12 @@ class Tune(unittest.TestCase):
         def broken(trial):
             raise RuntimeError("모든 trial 실패")
 
-        with mock.patch.object(hpo, "suggest", broken):
+        err = io.StringIO()
+        with mock.patch.object(hpo, "suggest", broken), contextlib.redirect_stderr(err):
             params, summary = hpo.tune(BASE, x[:1000], y[:1000], x[1000:], y[1000:], rounds=20,
                                        early_stopping=5, trials=3, timeout_s=60, seed=1)
+        # 모든 trial이 FAIL이면 첫 예외를 ERROR 한 줄로 남긴다(조용히 묻히지 않게)
+        self.assertIn("HPO ERROR: 모든 trial이 예외로 실패(3/3), 첫 예외 RuntimeError: 모든 trial 실패", err.getvalue())
         self.assertIsNone(params)
         self.assertEqual((summary["hpo_trials"], summary["hpo_failed"], summary["hpo_complete"]), (3, 3, 0))
         self.assertTrue(np.isnan(summary["hpo_default_calib_auc"]))
@@ -200,8 +207,11 @@ class TrainWithHpo(unittest.TestCase):
     def test_no_complete_trial_keeps_default_model(self):
         # 어떤 이유로든 끝난 trial이 없으면 예외 없이 기본 파라미터 모델을 저장·등록한다
         real = hpo.tune
-        with mock.patch.object(hpo, "tune", lambda *a, **kw: real(*a, **kw | {"timeout_s": 0})):
+        out = io.StringIO()
+        with mock.patch.object(hpo, "tune", lambda *a, **kw: real(*a, **kw | {"timeout_s": 0})), \
+                contextlib.redirect_stdout(out):
             _, logged = self.run_main("--hpo-trials", "2")
+        self.assertIn("끝난 trial이 없어(제한 시간 등, failed 0/", out.getvalue())
         metrics = logged["metrics"]
         self.assertEqual(metrics["hpo_complete"], 0)
         self.assertEqual(metrics["valid_auc"], metrics["default_valid_auc"])
@@ -213,8 +223,11 @@ class TrainWithHpo(unittest.TestCase):
         def broken(trial):
             raise RuntimeError("trial 실패")
 
-        with mock.patch.object(hpo, "suggest", broken):
+        out = io.StringIO()
+        with mock.patch.object(hpo, "suggest", broken), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(io.StringIO()):
             _, logged = self.run_main("--hpo-trials", "2")
+        self.assertIn("끝난 trial이 없어(모든 trial이 예외로 실패, failed 2/2)", out.getvalue())
         metrics = logged["metrics"]
         self.assertEqual((metrics["hpo_failed"], metrics["hpo_complete"]), (2, 0))
         self.assertEqual(metrics["valid_auc"], metrics["default_valid_auc"])

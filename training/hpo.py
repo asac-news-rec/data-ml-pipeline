@@ -11,6 +11,7 @@ trial마다 다시 쓴다(행렬을 새로 만들지 않는다). trial은 한 �
 시간: trial 수(HPO_TRIALS)와 전체 제한 시간(HPO_TIMEOUT_S) 중 먼저 닿는 쪽에서 멈춘다.
 가망 없는 trial은 MedianPruner로 중간에 끊는다.
 """
+import sys
 import time
 
 import numpy as np
@@ -71,7 +72,16 @@ def tune(base: dict, x_fit: np.ndarray, y_fit: np.ndarray, x_eval: np.ndarray, y
     dfit = lgb.Dataset(x_fit, label=y_fit, feature_name=names, params=DATASET_PARAMS, free_raw_data=False)
     deval = lgb.Dataset(x_eval, label=y_eval, feature_name=names, reference=dfit, params=DATASET_PARAMS)
 
+    errors: list[str] = []   # 예외 난 trial의 "타입: 메시지"(모든 trial이 FAIL일 때 원인을 찍는다)
+
     def objective(trial) -> float:
+        try:
+            return run_trial(trial)
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+            raise
+
+    def run_trial(trial) -> float:
         params = base | suggest(trial) | {"metric": "auc", "verbose": -1, "histogram_pool_size": HISTOGRAM_POOL_MB}
         model = lgb.train(params, dfit, num_boost_round=rounds, valid_sets=[deval], valid_names=["calib"],
                           callbacks=[lgb.early_stopping(early_stopping, verbose=False),
@@ -109,6 +119,11 @@ def tune(base: dict, x_fit: np.ndarray, y_fit: np.ndarray, x_eval: np.ndarray, y
         "hpo_default_calib_auc": float(first.value) if first and first.value is not None else float("nan"),
         "hpo_best_trial": study.best_trial.number if complete else -1,
     }
+    if ran and summary["hpo_failed"] == len(ran):
+        # 코드 회귀·데이터 문제처럼 trial마다 같은 예외가 나면 학습은 기본 파라미터로 성공 처리된다.
+        # Optuna WARNING만으로는 묻히므로 첫 예외를 ERROR로 한 줄 남긴다(로그 검색 "HPO ERROR").
+        print(f"HPO ERROR: 모든 trial이 예외로 실패({len(ran)}/{len(ran)}), 첫 예외 {errors[0] if errors else '알 수 없음'}",
+              file=sys.stderr)
     if not complete:
         # 끝난 trial이 없으면(제한 시간이 첫 trial 전에 지남, 모든 trial이 예외로 FAIL 등) study.best_*가 예외를 낸다.
         # None을 돌려주고 train_lgbm.py는 기본 파라미터 모델을 그대로 쓴다.
