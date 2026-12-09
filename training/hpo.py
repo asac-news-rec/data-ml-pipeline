@@ -58,7 +58,7 @@ def pruning_callback(trial, optuna):
 
 def tune(base: dict, x_fit: np.ndarray, y_fit: np.ndarray, x_eval: np.ndarray, y_eval: np.ndarray, *,
          rounds: int, early_stopping: int, trials: int, timeout_s: float, seed: int,
-         feature_name: list[str] | None = None) -> tuple[dict, dict]:
+         feature_name: list[str] | None = None) -> tuple[dict | None, dict]:
     """(찾은 파라미터 전체, 기록용 요약)을 돌려준다. 끝난 trial이 없으면 찾은 파라미터 자리는 None이다.
 
     x_eval·y_eval은 train 안의 검증 구간(calib)이다. valid를 넘기지 않는다.
