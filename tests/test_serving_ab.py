@@ -134,10 +134,18 @@ class LoadRouter(unittest.TestCase):
         with self.assertRaises(MissingAlias):
             self.load(factory(missing=("pctr_xgb@champion",), error=MissingAlias("INTERNAL_ERROR")))
 
-    def test_treatment_without_xgboost_package_fails(self):
-        """추론 이미지에 xgboost가 없으면(ImportError) 숨기지 않고 시작을 멈춘다."""
+    def test_treatment_without_xgboost_package_uses_control_model(self):
+        """추론 이미지에 xgboost가 없으면 Model.load가 RuntimeError를 낸다. treatment 때문에 서버가 안 뜨면 안 된다."""
+        with self.assertLogs("uvicorn.error", "WARNING") as logs:
+            router = self.load(factory(missing=("pctr_xgb@champion",),
+                                       error=RuntimeError("이미지에 xgboost가 없어 models:/pctr_xgb@champion를 읽지 못한다")))
+        self.assertIn("xgboost가 없어", logs.output[0])
+        self.assert_experiment_off(router)
+
+    def test_other_import_error_on_treatment_fails(self):
+        """Model.load가 바꾸지 않은 ImportError는 숨기지 않는다(이미지 자체가 깨졌다)."""
         with self.assertRaises(ModuleNotFoundError):
-            self.load(factory(missing=("pctr_xgb@champion",), error=ModuleNotFoundError("xgboost")))
+            self.load(factory(missing=("pctr_xgb@champion",), error=ModuleNotFoundError("lightgbm")))
 
     def test_treatment_with_other_features_uses_control_model(self):
         """피처를 바꿔 pctr만 새 열 모델로 옮겼을 때 옛 열 pctr_xgb 때문에 서버가 안 뜨면 안 된다."""

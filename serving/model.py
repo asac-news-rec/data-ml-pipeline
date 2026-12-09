@@ -43,10 +43,18 @@ class Model:
                 raise RuntimeError("MODEL_URI를 쓰려면 MLFLOW_TRACKING_URI가 필요하다")
             mlflow.set_tracking_uri(tracking)
             if "xgboost" in mlflow.models.get_model_info(self.uri).flavors:
-                import mlflow.xgboost
-
+                # 이미지에 xgboost가 없거나 이 xgboost가 모델 파일을 못 읽으면 다시 띄워도 같다. 피처 열 불일치처럼
+                # RuntimeError로 바꿔서, treatment arm이면 serving/ab.py load_router가 control 모델로 대체하고 실험을 끈다.
+                try:
+                    import mlflow.xgboost
+                    import xgboost
+                except ImportError as exc:
+                    raise RuntimeError(f"이미지에 xgboost가 없어 {self.uri}를 읽지 못한다: {exc}") from exc
                 # training/train_xgb.py가 Booster로 등록한다. sklearn 방식(XGBClassifier)이면 안의 Booster를 쓴다.
-                loaded = mlflow.xgboost.load_model(self.uri)
+                try:
+                    loaded = mlflow.xgboost.load_model(self.uri)
+                except xgboost.core.XGBoostError as exc:
+                    raise RuntimeError(f"xgboost {xgboost.__version__}가 {self.uri} 모델 파일을 읽지 못한다: {exc}") from exc
                 self.model = loaded.get_booster() if hasattr(loaded, "get_booster") else loaded
                 self.flavor = "xgboost"
             else:

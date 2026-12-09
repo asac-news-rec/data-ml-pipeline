@@ -120,7 +120,8 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
       그 URI 모델 하나를 모든 arm이 같이 쓰고 실험을 끈다(pick()이 arm=None, 경고 로그).
       Deployment env만 바꾸는 롤백을 지키려는 것이다.
     - 첫 arm(control) 모델은 꼭 있어야 한다. 없으면 시작하지 않는다.
-    - 나머지 arm은 등록 모델·alias가 MLflow에 없거나, 모델 피처 열이 이 서버와 달라 못 읽으면 첫 arm 모델로 점수를 내고
+    - 나머지 arm은 등록 모델·alias가 MLflow에 없거나, 다시 띄워도 못 읽는 모델(serving/model.py Model.load의 RuntimeError:
+      피처 열이 이 서버와 다름, 이미지에 xgboost 없음, xgboost가 모델 파일을 못 읽음)이면 첫 arm 모델로 점수를 내고
       실험을 끈다(fallback_arms, pick()이 arm=None). 첫 배포처럼 pctr_xgb@champion이 아직 없을 때가 이 경우다.
       treatment 하나 때문에 control 배포까지 막히지 않게 하려는 것이다.
       응답 ab_arm이 null이라 arm별 집계에서 빠지고, model_version에는 실제 모델이 실린다.
@@ -146,7 +147,8 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
             try:
                 model.load()
             except Exception as exc:
-                # serving/model.py Model.load는 피처 열이 다르면 RuntimeError를 낸다. MlflowException은 RuntimeError가 아니다.
+                # serving/model.py Model.load는 다시 띄워도 못 읽는 모델(피처 열 다름, xgboost 없음·못 읽음)에 RuntimeError를 낸다.
+                # MlflowException은 RuntimeError가 아니다.
                 if arm is first or not (is_missing_alias(exc) or type(exc) is RuntimeError):
                     raise
                 logger.warning("%s를 읽지 못했다(%s). arm %s는 %s 모델로 점수를 내고 A/B를 끈다(ab_arm=null)",

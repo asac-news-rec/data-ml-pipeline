@@ -2,10 +2,15 @@
 
 train_pctr(LightGBM, pctr)와 train_pctr_xgb(XGBoost, pctr_xgb) Pod가 차례로 돈다. Pod마다 training set을 만들고
 바로 학습한다(파일을 같은 Pod 안에서만 주고받는다). 두 Pod는 같은 TRAIN_END로 같은 구간의 training set을 만든다.
+그래서 training set 쿼리(BigQuery·Feast offline)가 하루 두 번 돈다. 12/9 실행 구간 기준 한 번에 약 0.21GB를 읽는다
+(entity 쿼리 dry run 59.6MB + Feast 원천 표 4개 전체 146MB 상한). 두 번째는 하루 약 0.21GB, 한 달 약 6GB 더 읽는다.
+GCS에 한 번만 쓰고 같이 읽는 방식은 쓰기 권한·정리 규칙이 새로 필요해 행 수가 늘면 바꾼다.
 한 Pod에 둘을 넣지 않은 것은 재시도(retries) 때 이미 등록한 LightGBM을 다시 학습·등록하지 않게 하려는 것이다.
 동시에 띄우지 않은 것은 worker 노드(e2-standard-2, 8GB)에 requests 3Gi Pod 두 개가 같이 뜨지 않을 수 있어서다.
 train_pctr_xgb는 train_pctr가 끝나거나 skip돼도 돈다(trigger_rule=none_failed). train_pctr가 실패하면 돌지 않는다.
-종료 코드 98(champion 유지)·99(클릭 부족)는 skipped가 된다.
+종료 코드 97(학습 이미지에 스크립트 없음)·98(champion 유지)·99(클릭 부족)는 skipped가 된다.
+97은 DAG를 학습 이미지보다 먼저 배포한 날(train_work_image에 training/train_xgb.py가 아직 없다)을 위한 것이다.
+training set을 만들기 전에 확인하고 건너뛴다. 그날 train_result는 skipped, DAG run은 success다.
 restart_inference_server는 학습 결과와 상관없이(trigger_rule=all_done) 매번 돈다.
 학습이 실패하면 train_result가 upstream_failed가 되어 DAG run은 실패로 남는다.
 A/B arm마다 읽는 모델(SERVING_ARMS, serving/ab.yaml과 같다)의 MLflow 버전과 추론 서버 Deployment의
@@ -48,6 +53,8 @@ ROLLOUT_TIMEOUT_S = 600
 VERSION_ANNOTATION = "news-rec/champion-version"
 # 추론 서버가 A/B arm마다 읽는 (등록 모델, alias). serving/ab.yaml arms 순서·값과 같아야 한다(tests/test_train_pctr_dag.py가 확인).
 SERVING_ARMS = (("pctr", "champion"), ("pctr_xgb", "champion"))
+# 학습 Pod 종료 코드. 98·99는 training/train_lgbm.py·train_xgb.py와 같다. 97은 아래 train_pod 명령이 낸다.
+SCRIPT_MISSING, NOT_PROMOTED, NOT_ENOUGH_CLICKS = 97, 98, 99
 
 
 def check_config(**context) -> None:
@@ -152,10 +159,14 @@ def train_pod(task_id: str, script: str, model_out: str, **kwargs) -> Kubernetes
         name=task_id.replace("_", "-"),
         image="{{ var.value.train_work_image }}",
         cmds=["sh", "-c"],
-        arguments=["python /app/training/build_training_set.py && "
+        # 학습 이미지가 아직 옛 버전이라 script가 없으면 training set을 만들지 않고 97(skipped)로 끝낸다.
+        arguments=[f"if [ ! -f /app/training/{script} ]; then "
+                   f"echo 'train_work_image에 training/{script}가 없다. 학습 이미지를 바꾸기 전이라 건너뛴다' >&2; "
+                   f"exit {SCRIPT_MISSING}; fi; "
+                   "python /app/training/build_training_set.py && "
                    f"python /app/training/{script} --training-set /tmp/training_set.parquet "
                    f"--model-out {model_out}"],
-        skip_on_exit_code=[98, 99],
+        skip_on_exit_code=[SCRIPT_MISSING, NOT_PROMOTED, NOT_ENOUGH_CLICKS],
         # worker 풀에서만 띄운다(infra #96부터 Spot이 아닌 일반 VM). 고정 노드에는 Airflow·Valkey·MLflow가 있다.
         node_selector={"pool": "worker"},
         tolerations=[k8s.V1Toleration(key="workload", operator="Equal", value="worker", effect="NoSchedule")],

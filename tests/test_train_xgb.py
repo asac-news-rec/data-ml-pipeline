@@ -51,6 +51,40 @@ class Calibrate(unittest.TestCase):
         # 순위는 그대로다(a > 0)
         self.assertTrue((np.argsort(final.inplace_predict(x)) == np.argsort(margin)).mean() > 0.99)
 
+    def test_early_stopped_slice_margin_is_a_times_margin_plus_b(self):
+        """main과 같은 흐름(early stopping → best_iteration까지 자름 → calibrate)에서 등식을 margin 단위로 확인한다.
+
+        binary:logistic margin = logit(base_score) + 모든 트리의 leaf 합이다. leaf × a, base_score → sigmoid(a·logit(base)+b)면
+        새 margin = a·logit(base) + b + a·leaf 합 = a·margin + b다. b는 모델에 한 번만 더해지는 base_score에만 넣는다.
+        """
+        import json
+        rng = np.random.default_rng(3)
+        x = rng.normal(size=(3000, 6))
+        x[::5, 2] = np.nan
+        y = (x[:, 0] + 0.5 * x[:, 1] + rng.normal(size=3000) > 1.5).astype(int)
+        dfit, dcalib = xgb.DMatrix(x[:2000], label=y[:2000]), xgb.DMatrix(x[2000:], label=y[2000:])
+        model = xgb.train({"objective": "binary:logistic", "eval_metric": "auc", "eta": 0.05, "max_depth": 4,
+                           "subsample": 0.8, "seed": 0}, dfit, 500, evals=[(dcalib, "calib")],
+                          early_stopping_rounds=30, verbose_eval=False)
+        self.assertLess(model.best_iteration + 1, model.num_boosted_rounds())   # early stopping이 실제로 걸렸다
+        best = model[: model.best_iteration + 1]
+        raw = json.loads(best.save_raw("json"))
+        self.assertEqual(len(raw["learner"]["gradient_booster"]["model"]["trees"]), model.best_iteration + 1)
+        base = float(np.ravel(json.loads(raw["learner"]["learner_model_param"]["base_score"]))[0])
+        self.assertNotAlmostEqual(base, 0.5, places=2)   # XGBoost가 label 평균으로 잡은 base_score(0.5 아님)
+
+        xc, yc = x[2000:], y[2000:]
+        margin = best.inplace_predict(xc, predict_type="margin")
+        no_base = xgb.DMatrix(xc)
+        no_base.set_base_margin(np.zeros(len(xc)))   # base_score 대신 0을 넣으면 leaf 합만 남는다
+        leaf_sum = best.predict(no_base, output_margin=True)
+        np.testing.assert_allclose(margin - leaf_sum, np.log(base / (1 - base)), atol=1e-5)
+
+        final, a, b = T.calibrate(best, xc, yc)
+        np.testing.assert_allclose(final.inplace_predict(xc, predict_type="margin"), a * margin + b, atol=1e-4)
+        np.testing.assert_allclose(final.inplace_predict(xc), 1 / (1 + np.exp(-(a * margin + b))), atol=1e-5)
+        self.assertEqual(final.num_boosted_rounds(), model.best_iteration + 1)   # 잘린 트리만 남는다
+
     def test_negative_slope_stops(self):
         rng = np.random.default_rng(2)
         x = rng.normal(size=(500, 3))

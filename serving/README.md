@@ -71,8 +71,9 @@ uv run --frozen --extra serving python -c "import json; from serving.app import 
 - 독자는 `sha256(salt:reader_id) % 100` 버킷으로 arm에 고정된다. 같은 독자는 서버가 여러 대여도, 재시작해도 같은 arm이다.
 - arm 모델은 `models:/{model}@{alias}`로 읽는다(`models:/pctr@champion`, `models:/pctr_xgb@champion`). `serving/model.py`가 MLmodel의 flavor(lightgbm·xgboost)를 보고 읽는다. 두 모델 모두 `predict`가 보정된 확률을 낸다.
 - 첫 arm URI는 Deployment env `MODEL_URI`(`models:/pctr@champion`)와 같아야 한다. 다르면 롤백으로 본다(아래).
-- 첫 arm(control) 모델을 못 읽으면 서버는 뜨지 않는다. MLflow 장애, 이미지에 xgboost가 없는 경우도 시작을 멈춘다.
-- 다른 arm은 등록 모델·alias가 MLflow에 없거나 피처 열이 달라 못 읽으면 첫 arm 모델로 점수를 내고 **실험 전체를 끈다**(경고 로그). 첫 배포처럼 `pctr_xgb@champion`이 아직 없을 때가 이 경우다.
+- 첫 arm(control) 모델을 못 읽으면 서버는 뜨지 않는다. MLflow 장애도 시작을 멈춘다(쿠버네티스가 다시 띄운다).
+- 다른 arm은 등록 모델·alias가 MLflow에 없거나, 다시 띄워도 못 읽는 모델(피처 열이 다름, 이미지에 xgboost가 없음, xgboost가 모델 파일을 못 읽음)이면 첫 arm 모델로 점수를 내고 **실험 전체를 끈다**(경고 로그). 첫 배포처럼 `pctr_xgb@champion`이 아직 없을 때가 이 경우다. treatment 모델 하나 때문에 추론 서버가 뜨지 못하는 일은 없다.
+- 이 상태는 `train_pctr`가 감지하지 않는다. `restart_inference_server`는 MLflow 버전과 Deployment annotation만 비교하므로, 버전이 같으면 실험이 꺼져 있어도 재시작하지 않는다(재시작해도 같은 모델을 다시 못 읽는다). `/v1/model`의 `ab_enabled`·`fallback_arms`와 시작 경고 로그로 본다.
 - 실험을 끈 동안 응답 `ab_arm`과 저장 목록의 arm은 모두 null이다. 두 arm이 같은 모델이라 arm별 집계에 넣으면 차이가 희석되기 때문이다. 대체한 arm만 null로 두면 남은 arm과 비교할 대상이 없어서 전체를 끈다.
 - 상태는 `/v1/model`의 `ab_enabled`, `disabled_reason`, `fallback_arms`, `arm_models`(arm별 설정 URI), `model_versions`(실제로 읽은 버전)로 본다. `pctr_xgb@champion`이 생기면 `train_pctr`가 추론 서버를 재시작하고, 재시작 뒤 실험이 켜진다.
 - 응답 `ab_arm`은 독자의 arm, `model_version`은 실제로 점수를 낸 모델이다(`pctr@8`, `pctr_xgb@1`). 모델별 CTR은 반환 기록의 `model_version`으로 집계한다.

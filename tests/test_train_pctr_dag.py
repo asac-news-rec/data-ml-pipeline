@@ -91,7 +91,23 @@ class Dag(unittest.TestCase):
             self.assertEqual(train.startup_timeout_seconds, 600)
             self.assertEqual(train.execution_timeout.total_seconds(), 3600)
             self.assertEqual(train.container_resources.limits["memory"], "5Gi")
-            self.assertEqual(train.skip_on_exit_code, [98, 99])
+            self.assertEqual(train.skip_on_exit_code, [97, 98, 99])
+
+    def test_missing_script_in_old_image_skips_before_building_training_set(self):
+        """DAG가 학습 이미지보다 먼저 배포된 날: train_xgb.py가 없으면 BigQuery를 읽기 전에 97(skipped)로 끝난다."""
+        import subprocess
+        for task_id in ("train_pctr", "train_pctr_xgb"):
+            command = T.dag.get_task(task_id).arguments[0]
+            # 이 테스트 환경에는 /app/training이 없다. 옛 이미지처럼 script가 없는 경우다.
+            result = subprocess.run(["sh", "-c", command], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, T.SCRIPT_MISSING, result.stderr)
+            self.assertIn("가 없다", result.stderr)
+            self.assertNotIn("build_training_set", result.stderr)   # python을 부르지 않았다
+
+    def test_skipped_xgb_does_not_fail_the_run(self):
+        """97로 skip되면 train_result는 skipped(all_success), restart는 그대로 돈다(all_done). run은 success다."""
+        self.assertEqual(T.dag.get_task("train_result").trigger_rule, "all_success")
+        self.assertEqual(T.dag.get_task("restart_inference_server").trigger_rule, "all_done")
 
     def test_xgb_pod_runs_after_lgbm_with_same_training_window(self):
         """XGBoost는 LightGBM 다음에 같은 TRAIN_END·설정으로 돈다. LightGBM이 skip(98·99)돼도 돌고, 실패하면 돌지 않는다."""

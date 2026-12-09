@@ -1,5 +1,6 @@
 """추론 서버 모델 로드: gs:// 경로, feature 이름 검사, MLflow LightGBM·XGBoost 모델."""
 import os
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -127,6 +128,20 @@ class MlflowRegistry(unittest.TestCase):
         model.load()
         self.assertEqual((model.flavor, model.version), ("lightgbm", f"pctr@{version}"))
         np.testing.assert_allclose(model.predict(self.x[:7]), booster.predict(self.x[:7]))
+
+    def test_xgboost_unreadable_is_runtime_error(self):
+        """이미지에 xgboost가 없거나 모델 파일을 못 읽으면 RuntimeError(serving/ab.py가 treatment를 대체하고 실험을 끈다)."""
+        import mlflow.xgboost
+        import xgboost as xgb
+
+        booster = xgb.train({"objective": "binary:logistic", "max_depth": 2},
+                            xgb.DMatrix(self.x, label=self.y, feature_names=feature_names()), 2)
+        self.register("pctr_xgb_bad", lambda m, **kw: mlflow.xgboost.log_model(m, model_format="json", **kw), booster)
+        with patch.dict(sys.modules, {"xgboost": None}), self.assertRaisesRegex(RuntimeError, "xgboost가 없어"):
+            M.Model("models:/pctr_xgb_bad@champion").load()
+        with patch.object(mlflow.xgboost, "load_model", side_effect=xgb.core.XGBoostError("bad model")), \
+                self.assertRaisesRegex(RuntimeError, "모델 파일을 읽지 못한다"):
+            M.Model("models:/pctr_xgb_bad@champion").load()
 
     def test_xgboost_with_other_feature_order_fails(self):
         import mlflow.xgboost
