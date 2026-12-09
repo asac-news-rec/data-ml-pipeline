@@ -72,7 +72,7 @@ class Router:
 
     다음 경우는 실험을 끈 상태다. pick()은 arm=None(실험 미참여)과 첫 arm 모델을 돌려준다.
     - pinned: MODEL_URI 버전 고정 롤백
-    - fallback_arms: alias가 없거나 피처 열이 달라 첫 arm 모델로 대체한 arm. 한 arm만 null로 두면 그 arm의 독자만
+    - fallback_arms: alias가 없거나, 피처 열이 다르거나, 첫 arm과 같은 버전이라 첫 arm 모델로 대체한 arm. 한 arm만 null로 두면 그 arm의 독자만
       빠져 남은 arm과 비교할 대상이 없다. 그래서 하나라도 대체하면 실험 전체를 끈다.
     """
 
@@ -93,7 +93,7 @@ class Router:
         if self.pinned:
             return f"MODEL_URI 버전 고정({self.pinned})"
         if self.fallback_arms:
-            return f"arm {', '.join(self.fallback_arms)} 모델을 못 읽어 첫 arm 모델로 대체"
+            return f"arm {', '.join(self.fallback_arms)} 모델을 못 읽었거나 첫 arm과 같은 버전이라 첫 arm 모델로 대체"
         return None
 
     def pick(self, reader_id: str):
@@ -125,6 +125,8 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
       실험을 끈다(fallback_arms, pick()이 arm=None). 첫 배포처럼 pctr_xgb@champion이 아직 없을 때가 이 경우다.
       treatment 하나 때문에 control 배포까지 막히지 않게 하려는 것이다.
       응답 ab_arm이 null이라 arm별 집계에서 빠지고, model_version에는 실제 모델이 실린다.
+    - 다른 URI의 arm이 같은 버전을 읽으면(같은 등록 모델의 alias를 arm별로 조회하는 사이에 train_lgbm이 alias를 옮김)
+      두 arm 점수가 같으므로 위와 같이 실험을 끈다. 같은 URI를 쓰는 arm(설정상 A/A)은 그대로 둔다.
     - MLflow 장애처럼 그 밖의 실패는 숨기지 않고 시작을 멈춘다(쿠버네티스가 다시 띄운다).
     """
     config = config or load_config()
@@ -140,7 +142,7 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
         model = make_model(base)
         model.load()
         return Router(config, {arm.name: model for arm in config.arms}, pinned=base)
-    by_uri, models, failed = {}, {}, set()
+    by_uri, failed = {}, set()
     for arm in config.arms:
         if arm.uri not in by_uri:
             model = make_model(arm.uri)
@@ -156,6 +158,17 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
                 model = by_uri[first.uri]
                 failed.add(arm.uri)
             by_uri[arm.uri] = model
-        models[arm.name] = by_uri[arm.uri]
+    # alias는 arm마다 따로 조회한다(serving/model.py Model._resolve). 같은 등록 모델의 두 alias를 쓰는 설정에서 두 조회 사이에
+    # train_lgbm이 alias를 옮기면(champion v6을 읽은 직후 champion=v7·challenger=v6) 다른 URI가 같은 버전을 가리켜
+    # 두 arm 점수가 같아진다. 그대로 실험을 켜면 그 노출이 arm별 집계에 섞이므로 대체한 arm처럼 실험을 끈다.
+    control = by_uri[first.uri]
+    for arm in config.arms[1:]:
+        model = by_uri[arm.uri]
+        if arm.uri != first.uri and arm.uri not in failed and model.version == control.version:
+            logger.warning("%s와 %s가 같은 버전 %s다(alias를 읽는 사이에 옮겨짐). A/B를 끈다(ab_arm=null)",
+                           arm.uri, first.uri, control.version)
+            by_uri[arm.uri] = control
+            failed.add(arm.uri)
+    models = {arm.name: by_uri[arm.uri] for arm in config.arms}
     fallback = tuple(arm.name for arm in config.arms if arm.uri in failed)
     return Router(config, models, fallback_arms=fallback)

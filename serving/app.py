@@ -80,7 +80,7 @@ class RecommendResponse(BaseModel):
     ab_arm: str | None = Field(title="A/B arm", description=(
         "이 독자가 들어간 A/B 테스트 arm(serving/ab.yaml의 name, 예: control, treatment). reader_id로 고정된다. "
         "다음 페이지는 첫 조회 때의 arm이다. null이면 실험 미참여다. 실험이 꺼진 동안(MODEL_URI 버전 고정 롤백 중이거나, "
-        "treatment 모델이 없거나 못 읽어 모든 독자가 control 모델로 점수를 받을 때)과 "
+        "treatment 모델이 없거나 못 읽거나 control과 같은 버전이라 모든 독자가 control 모델로 점수를 받을 때)과 "
         "A/B 배포 전에 만든 목록의 다음 페이지가 null이다. arm별 집계에서 null은 뺀다. 모델별 집계는 model_version으로 한다."))
     items: list[RecommendItem] = Field(title="추천 기사 목록", description=(
         "추천 순서대로 정렬한 기사. 최대 size개. 조건에 맞는 기사가 없으면 빈 배열. 이 순서대로 화면에 보여 준다."))
@@ -268,7 +268,7 @@ def model_version() -> dict:
     """A/B arm별로 올라간 모델 버전. 사람이 확인할 때 쓰고 WAS는 부르지 않는다(/v1/recommend 응답에 들어 있다).
 
     ab_enabled가 false면 실험을 끈 상태이고 이때 응답 ab_arm은 모두 null이다. 이유는 disabled_reason에 있다
-    (MODEL_URI 버전 고정 롤백이면 pinned_model_uri, treatment 모델을 못 읽어 대체했으면 fallback_arms).
+    (MODEL_URI 버전 고정 롤백이면 pinned_model_uri, treatment 모델을 못 읽었거나 control과 같은 버전이라 대체했으면 fallback_arms).
     arm_models는 ab.yaml이 arm마다 정한 MLflow 모델(models:/pctr@champion 등), model_versions는 실제로 읽은 버전이다.
     """
     if not app.state.ready:

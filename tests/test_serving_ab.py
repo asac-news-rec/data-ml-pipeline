@@ -158,11 +158,28 @@ class LoadRouter(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.load(factory(missing=("pctr@champion",), error=RuntimeError("feature 순서가 다르다")))
 
+    def test_arms_reading_same_version_turn_experiment_off(self):
+        """같은 등록 모델의 두 alias를 읽는 사이에 alias가 옮겨져 두 arm이 같은 버전(pctr@6)이면 실험을 끈다."""
+        self.config = ab.load_config(write(ARMS.replace("model: pctr_xgb, alias: champion", "model: pctr, alias: challenger")))
+
+        def make(uri=None):
+            model = FakeModel(uri)
+            model.load = lambda: setattr(model, "version", "pctr@6")
+            return model
+
+        with self.assertLogs("uvicorn.error", "WARNING") as logs:
+            router = self.load(make)
+        self.assertIn("같은 버전 pctr@6", logs.output[0])
+        self.assertIs(router.models["treatment"], router.models["control"])
+        self.assert_experiment_off(router)
+        self.assertIn("같은 버전", router.disabled_reason)
+
     def test_same_uri_loads_once(self):
         self.config = ab.load_config(write(ARMS.replace("model: pctr_xgb", "model: pctr")))
         router = self.load(factory())
         self.assertEqual(FakeModel.loads, ["models:/pctr@champion"])
         self.assertIs(router.models["treatment"], router.models["control"])
+        self.assertIsNone(router.disabled_reason)   # 설정에서 같은 URI(A/A)를 고른 것은 끄지 않는다
 
     def test_same_alias_of_different_models_loads_both(self):
         """alias가 같아도(champion) 등록 모델이 다르면 따로 읽는다."""
