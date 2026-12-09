@@ -34,7 +34,7 @@ class ModelLoad(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.load(list(reversed(feature_names())))
 
-    def load_mlflow(self, loaded, names):
+    def load_mlflow(self, loaded, names, uri="models:/pctr@champion", client=None, loaded_uris=None):
         import sys
         import types
         loaded_booster = loaded if isinstance(loaded, lightgbm.Booster) else loaded.booster_
@@ -42,12 +42,16 @@ class ModelLoad(unittest.TestCase):
         mlflow = types.ModuleType("mlflow")
         mlflow.set_tracking_uri = lambda uri: None
         mlflow.lightgbm = types.ModuleType("mlflow.lightgbm")
-        mlflow.lightgbm.load_model = lambda uri: loaded
+        loaded_uris = [] if loaded_uris is None else loaded_uris
+        mlflow.lightgbm.load_model = lambda uri: loaded_uris.append(uri) or loaded
         mlflow.models = types.ModuleType("mlflow.models")
-        mlflow.models.get_model_info = lambda uri: SimpleNamespace(flavors={"lightgbm": {}, "python_function": {}})
-        mlflow.MlflowClient = MagicMock()
-        mlflow.MlflowClient.return_value.get_model_version_by_alias.return_value.version = "7"
-        env = {"MODEL_URI": "models:/pctr@champion", "MLFLOW_TRACKING_URI": "http://mlflow"}
+        mlflow.models.get_model_info = lambda uri: loaded_uris.append(f"info:{uri}") or SimpleNamespace(
+            flavors={"lightgbm": {}, "python_function": {}})
+        if client is None:
+            client = MagicMock()
+            client.get_model_version_by_alias.return_value.version = "7"
+        mlflow.MlflowClient = MagicMock(return_value=client)
+        env = {"MODEL_URI": uri, "MLFLOW_TRACKING_URI": "http://mlflow"}
         with patch.dict(os.environ, env), patch.dict(sys.modules, {"mlflow": mlflow, "mlflow.lightgbm": mlflow.lightgbm,
                                                             "mlflow.models": mlflow.models}):
             model = M.Model()
@@ -63,6 +67,47 @@ class ModelLoad(unittest.TestCase):
         model = self.load_mlflow(loaded, feature_names())
         self.assertIs(model.model, loaded.booster_)
         self.assertEqual(model.version, "pctr@7")
+
+    def test_alias_resolved_once_and_loaded_by_version(self):
+        # alias를 한 번만 조회하고 그 버전을 읽는다. 조회 뒤 alias가 v8로 옮겨져도 읽은 모델과 model_version은 v7로 같다.
+        class MovingAliasClient:
+            """get_model_version_by_alias를 부를 때마다 alias가 다음 버전으로 옮겨진 것처럼 답한다."""
+            def __init__(self):
+                self.calls = []
+
+            def get_model_version_by_alias(self, name, alias):
+                self.calls.append((name, alias))
+                return MagicMock(version=str(6 + len(self.calls)))
+
+        client, loaded_uris = MovingAliasClient(), []
+        model = self.load_mlflow(MagicMock(spec=lightgbm.Booster), feature_names(),
+                                 uri="models:/pctr@challenger", client=client, loaded_uris=loaded_uris)
+        self.assertEqual(client.calls, [("pctr", "challenger")])
+        self.assertEqual(loaded_uris, ["info:models:/pctr/7", "models:/pctr/7"])   # flavor 확인도 같은 버전
+        self.assertEqual(model.version, "pctr@7")
+        self.assertEqual(model.uri, "models:/pctr@challenger")   # serving/ab.py uri_alias가 보는 원래 URI
+
+    def test_pinned_version_uri_is_loaded_as_is(self):
+        # 버전 고정 롤백(MODEL_URI=models:/pctr/5)은 alias 조회 없이 그 URI를 읽는다
+        client, loaded_uris = MagicMock(), []
+        model = self.load_mlflow(MagicMock(spec=lightgbm.Booster), feature_names(),
+                                 uri="models:/pctr/5", client=client, loaded_uris=loaded_uris)
+        client.get_model_version_by_alias.assert_not_called()
+        self.assertEqual(loaded_uris, ["info:models:/pctr/5", "models:/pctr/5"])
+        self.assertEqual(model.version, "models:/pctr/5")
+
+    def test_missing_alias_error_reaches_caller(self):
+        # alias가 없으면 조회 예외(MlflowException RESOURCE_DOES_NOT_EXIST)가 그대로 나가고 모델은 읽지 않는다.
+        # serving/ab.py load_router가 is_missing_alias로 challenger를 fallback 처리한다.
+        err = Exception("alias 없음")
+        err.error_code = "RESOURCE_DOES_NOT_EXIST"
+        client, loaded_uris = MagicMock(), []
+        client.get_model_version_by_alias.side_effect = err
+        with self.assertRaises(Exception) as ctx:
+            self.load_mlflow(MagicMock(spec=lightgbm.Booster), feature_names(),
+                             uri="models:/pctr@challenger", client=client, loaded_uris=loaded_uris)
+        self.assertIs(ctx.exception, err)
+        self.assertEqual(loaded_uris, [])
 
 
 class MlflowRegistry(unittest.TestCase):
@@ -116,6 +161,32 @@ class MlflowRegistry(unittest.TestCase):
         np.testing.assert_allclose(scores, booster.predict(xgb.DMatrix(self.x[:7], feature_names=feature_names())),
                                    rtol=1e-6)
         self.assertEqual(M.check_scores(scores, 7).shape, (7,))
+
+    def test_xgboost_alias_moving_after_lookup_loads_looked_up_version(self):
+        """alias를 조회한 직후 학습 DAG가 alias를 옮겨도 flavor 확인·읽기·model_version이 모두 조회한 버전이다."""
+        import mlflow.xgboost
+        import xgboost as xgb
+        from mlflow import MlflowClient
+
+        log = lambda m, **kw: mlflow.xgboost.log_model(m, model_format="json", **kw)  # noqa: E731
+        dtrain = xgb.DMatrix(self.x, label=self.y, feature_names=feature_names())
+        old = xgb.train({"objective": "binary:logistic", "max_depth": 2}, dtrain, 2)
+        new = xgb.train({"objective": "binary:logistic", "max_depth": 3}, dtrain, 8)
+        new_version = self.register("pctr_xgb_move", log, new)
+        old_version = self.register("pctr_xgb_move", log, old)   # champion = old
+        real = MlflowClient.get_model_version_by_alias
+
+        def lookup_then_move(client, name, alias):
+            mv = real(client, name, alias)
+            client.set_registered_model_alias(name, alias, new_version)   # 조회 직후 alias가 옮겨진다
+            return mv
+
+        with patch.object(MlflowClient, "get_model_version_by_alias", lookup_then_move):
+            model = M.Model("models:/pctr_xgb_move@champion")
+            model.load()
+        self.assertEqual(model.version, f"pctr_xgb_move@{old_version}")
+        np.testing.assert_allclose(model.predict(self.x[:7]),
+                                   old.predict(xgb.DMatrix(self.x[:7], feature_names=feature_names())), rtol=1e-6)
 
     def test_lightgbm_model_still_loads(self):
         import lightgbm as lgb
