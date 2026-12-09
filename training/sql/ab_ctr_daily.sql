@@ -17,7 +17,7 @@
 -- 결과: date(KST), segment, model_version, impressions, clicks, ctr, readers.
 --   model_version NULL = 그 행을 남긴 backend가 model_version을 보내지 않았다(backend #30 머지 전 등).
 --
--- [A/B arm 자리] clean.served에 ab_arm 열이 생기면(로그 담당 쪽 작업, 추론 서버 응답에는 data-ml-pipeline #85로 이미 있다)
+-- [A/B arm 자리] clean.served에 ab_arm 열이 생기면(로그 담당 쪽 작업. 추론 서버 응답의 ab_arm은 data-ml-pipeline #85에서 추가 중이고 아직 머지 전이다)
 --   아래 SELECT와 GROUP BY·ORDER BY에 `s.ab_arm`을 segment 뒤, model_version 앞에 넣는다. 그 전 행은 ab_arm이 NULL이다.
 
 WITH collector_readers AS (

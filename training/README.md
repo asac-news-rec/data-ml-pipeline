@@ -146,7 +146,7 @@ GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --dry-run  # �
 
 ### A/B arm
 
-추론 서버 응답에는 `ab_arm`이 있다(#85). `clean.served`에는 아직 `ab_arm` 열이 없다. 로그 쪽에서 열이 생기면 `training/sql/ab_ctr_daily.sql`의 SELECT·GROUP BY·ORDER BY에 `s.ab_arm`을 `segment` 뒤, `model_version` 앞에 넣는다.
+추론 서버 응답 `ab_arm`은 #85에서 추가 중이다(2026-12-09 기준 머지 전). `clean.served`에는 아직 `ab_arm` 열이 없다. 로그 쪽에서 열이 생기면 `training/sql/ab_ctr_daily.sql`의 SELECT·GROUP BY·ORDER BY에 `s.ab_arm`을 `segment` 뒤, `model_version` 앞에 넣는다.
 
 ### Looker Studio 대시보드
 
