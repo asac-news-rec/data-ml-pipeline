@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import time
+from contextlib import ExitStack
 import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -147,15 +148,20 @@ class RequestPath(unittest.TestCase):
 
 
 class Lifespan(unittest.TestCase):
-    def test_lifespan_starts_refresh_and_store_never_expires(self):
-        """lifespan이 후보 목록·registry를 시작 때 읽고, 서빙 store의 registry 캐시는 만료되지 않는다(cache_ttl 0)."""
+    def test_lifespan_reads_candidates_and_registry_once_at_start(self):
+        """lifespan이 요청을 받기 전에 후보 목록과 registry를 한 번 읽는다."""
         store = MagicMock()
         model = MagicMock(version="v")
         source = Source(articles("a"))
 
         async def start():
-            with patch.object(A, "load_store", return_value=store), patch.object(A, "Model", return_value=model), \
-                    patch.object(A, "CandidatePool", lambda: R.CandidatePool("x", reader=source)):
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(A, "load_store", return_value=store))
+                stack.enter_context(patch.object(A, "CandidatePool", lambda: R.CandidatePool("x", reader=source)))
+                # 모델 읽기: 지금은 serving/model.py Model, A/B(#85) 뒤에는 serving/ab.py load_router
+                for name in ("Model", "load_router"):
+                    if hasattr(A, name):
+                        stack.enter_context(patch.object(A, name, return_value=model))
                 async with A.lifespan(A.app):
                     self.assertTrue(A.app.state.ready)
                     self.assertEqual(source.calls, 1)
