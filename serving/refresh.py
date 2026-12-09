@@ -86,7 +86,7 @@ def warm_online(store) -> None:
 @asynccontextmanager
 async def running(app, load_store: Callable, logger, candidates_s: float = CANDIDATES_REFRESH_S,
                   registry_s: float = REGISTRY_REFRESH_S, retry_s: float = RETRY_S):
-    """시작할 때 후보 목록과 registry를 한 번 읽고, 서버가 도는 동안 주기 갱신 작업 2개를 띄운다."""
+    """시작할 때 후보 목록과 registry를 한 번 읽고 Valkey 연결을 미리 연 뒤, 서버가 도는 동안 주기 갱신 작업 2개를 띄운다."""
     candidates, registry = Status(candidates_s), Status(registry_s)
     app.state.refresh = {"candidates": candidates, "registry": registry}
     first_wait_s = candidates_s
@@ -107,6 +107,12 @@ async def running(app, load_store: Callable, logger, candidates_s: float = CANDI
             # registry가 없으면 점수를 낼 수 없다. lifespan 밖으로 내보내 프로세스를 끝내고 재시작에 맡긴다.
             logger.exception("Feast registry 첫 읽기 실패")
             raise
+        try:
+            # lifespan의 yield 전이라 첫 요청 전에 Valkey 연결을 연다. 안 하면 첫 /v1/recommend가 연결을 연다.
+            await asyncio.to_thread(warm_online, app.state.store)
+        except Exception:
+            # Valkey 장애로 시작을 막지 않는다. 요청이 들어오면 그때 연결을 다시 시도한다.
+            logger.warning("시작할 때 Valkey 연결을 미리 열지 못했다. 그대로 띄운다", exc_info=True)
 
     def reload_store() -> None:
         # 쓰던 store의 refresh_registry()는 registry 잠금을 잡은 채 GCS를 읽어 그동안 요청이 기다린다.

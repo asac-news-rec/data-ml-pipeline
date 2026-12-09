@@ -99,7 +99,7 @@ class Refresh(unittest.TestCase):
         async def run():
             with self.assertLogs("test.refresh", "ERROR"):
                 async with refresh.running(app, load_store, LOG, candidates_s=60, registry_s=0.02, retry_s=0.02):
-                    old.get_feature_service.assert_called_once()        # 시작 때 registry를 미리 읽음
+                    old.get_feature_service.assert_called()             # 시작 때 registry를 미리 읽음
                     await until(lambda: load_store.call_count >= 1)
                     self.assertIs(app.state.store, old)                  # 첫 다시 읽기 실패: 그대로
                     await until(lambda: app.state.store is new)
@@ -120,7 +120,34 @@ class Refresh(unittest.TestCase):
             rows = new.get_online_features.call_args_list[0].kwargs["entity_rows"]
             self.assertEqual([(r["reader_id"], r["article_id"]) for r in rows],
                              [(refresh.WARMUP_READER, refresh.WARMUP_ARTICLE)])
-            old.get_online_features.assert_not_called()
+            old.get_online_features.assert_called_once()        # 시작할 때 미리 연 1번뿐, 다시 읽기에서는 안 씀
+        asyncio.run(run())
+
+    def test_startup_opens_valkey_before_serving(self):
+        """시작할 때 registry를 읽은 뒤 요청 전에 Valkey를 1건 미리 읽는다."""
+        store = MagicMock(name="store")
+        app = state(Source(articles("a")), store=store)
+
+        async def run():
+            async with refresh.running(app, MagicMock(), LOG, candidates_s=60, registry_s=60):
+                store.get_online_features.assert_called_once()
+                rows = store.get_online_features.call_args.kwargs["entity_rows"]
+                self.assertEqual([(r["reader_id"], r["article_id"]) for r in rows],
+                                 [(refresh.WARMUP_READER, refresh.WARMUP_ARTICLE)])
+        asyncio.run(run())
+
+    def test_startup_continues_if_valkey_warmup_fails(self):
+        """Valkey 장애로 시작이 막히지 않는다. WARNING만 남기고 registry 상태는 성공이다."""
+        store = MagicMock(name="store")
+        store.get_online_features.side_effect = ConnectionError("valkey down")
+        app = state(Source(articles("a")), store=store)
+
+        async def run():
+            with self.assertLogs("test.refresh", "WARNING") as logs:
+                async with refresh.running(app, MagicMock(), LOG, candidates_s=60, registry_s=60):
+                    self.assertIs(app.state.store, store)
+                    self.assertEqual(app.state.refresh["registry"].failures, 0)
+            self.assertIn("시작할 때 Valkey 연결을 미리 열지 못했다", "".join(logs.output))
         asyncio.run(run())
 
     def test_registry_reload_swaps_even_if_valkey_warmup_fails(self):
@@ -231,7 +258,11 @@ class Lifespan(unittest.TestCase):
                 async with A.lifespan(A.app):
                     self.assertTrue(A.app.state.ready)
                     self.assertEqual(source.calls, 1)
-                    store.get_feature_service.assert_called_once()
+                    # registry 미리 읽기 1번 + Valkey 미리 열기(fetch_online) 1번. 둘 다 캐시를 쓴다
+                    self.assertEqual(store.get_feature_service.call_count, 2)
+                    for c in store.get_feature_service.call_args_list:
+                        self.assertEqual(c.kwargs, {"allow_cache": True})
+                    store.get_online_features.assert_called_once()
         asyncio.run(start())
 
     def test_readyz_waits_for_first_candidates(self):

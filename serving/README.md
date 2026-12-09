@@ -73,6 +73,7 @@ GCS에서 다시 읽는 일은 `serving/refresh.py`의 백그라운드 작업 2�
 - `serving/app.py` `load_store()`는 서빙 store만 registry `cache_ttl_seconds`를 0(만료 없음)으로 바꾼다. Feast 0.68 기본값 600초면 만료된 뒤 첫 요청이 그 안에서 registry를 다시 받는다. `feature_store.gcp.yaml`은 Airflow materialize·학습도 쓰므로 고치지 않는다.
 - Feast 0.68 파일 registry(`feast.infra.registry.registry.Registry`)는 `cache_mode: thread`를 줘도 백그라운드 갱신을 하지 않는다. 쓰던 store의 `refresh_registry()`는 registry 잠금을 잡은 채 GCS를 읽어 그동안 요청이 기다린다. 그래서 새 store로 바꿔 끼운다.
 - `serving/features.py` `fetch_online()`은 `get_feature_service(SERVICE, allow_cache=True)`로 부른다. Feast 기본값 `allow_cache=False`는 부를 때마다 registry를 GCS에서 새로 받는다(bucket 조회·존재 확인·다운로드 3번).
+- 시작할 때도 registry를 읽은 뒤 요청을 받기 전에(`lifespan`의 `yield` 전) 같은 방법으로 Valkey 연결을 미리 연다. 실패해도 서버는 뜬다(WARNING 로그).
 - registry를 다시 읽은 새 store는 바꿔 끼우기 전에 `fetch_online`을 없는 독자·기사 1건으로 불러 Valkey 연결을 미리 연다(`warm_online`). Feast 0.68 `RedisOnlineStore`는 클라이언트를 처음 읽을 때 만들기 때문에, 안 하면 바꿔 끼운 뒤 첫 요청이 연결을 연다. 미리 열기에 실패해도 바꿔 끼운다(WARNING 로그).
 - 쓰던 store의 Valkey 연결은 닫지 않는다. 바꿔 끼우는 순간 쓰던 store로 처리 중인 요청이 있을 수 있고, Feast 0.68에는 동기 Redis 클라이언트를 닫는 API가 없다(`FeatureStore.close()` → `OnlineStore.close()`는 아무것도 하지 않는다). 쓰던 store가 수거되면 redis-py `Connection.__del__`이 닫는다.
 - 서버가 끝나면 작업 2개를 취소한다.
