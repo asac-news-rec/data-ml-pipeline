@@ -252,23 +252,32 @@ def healthz() -> dict:
 
 @app.get("/readyz", include_in_schema=False, responses=UNAVAILABLE, summary="요청을 받을 준비 확인(쿠버네티스용)")
 def readyz() -> dict:
-    """시작할 때 모델과 Feast 정의를 읽었으면 200, 읽기 전이면 503. 쿠버네티스 readiness가 부르고 WAS는 부르지 않는다.
+    """모델·Feast 정의·후보 목록을 다 읽었으면 200, 하나라도 읽기 전이면 503. 쿠버네티스 readiness가 부르고 WAS는 부르지 않는다.
 
-    읽기에 실패하면 프로세스가 끝나고 쿠버네티스가 다시 띄운다.
+    모델·Feast 정의 읽기에 실패하면 프로세스가 끝나고 쿠버네티스가 다시 띄운다.
+    후보 목록은 첫 읽기에 실패해도 프로세스는 살아 있고 serving/refresh.py가 REFRESH_RETRY_S초마다 다시 읽는다.
+    처음 읽을 때까지 503이라 롤링 배포 중에는 이전 Pod가 계속 트래픽을 받는다.
+    한 번 읽은 뒤 다시 읽기가 실패하면 이전 목록을 쓰므로 200을 유지한다(모든 Pod가 같이 빠지지 않게).
 
-    Valkey 접속은 확인하지 않는다. Valkey 장애는 /v1/rank의 503으로 드러난다.
+    Valkey 접속은 확인하지 않는다. Valkey 장애는 /v1/recommend의 503으로 드러난다.
     """
-    if not app.state.ready:
+    if not app.state.ready or app.state.pool.loaded_at is None:
         raise HTTPException(503, detail="not ready")
     return {"status": "ready", "model_version": app.state.model.version}
 
 
 @app.get("/v1/model", include_in_schema=False, responses=UNAVAILABLE, summary="올라간 모델 버전(운영 확인용)")
 def model_version() -> dict:
-    """지금 올라간 모델 버전. 사람이 확인할 때 쓰고 WAS는 부르지 않는다(/v1/rank 응답에 들어 있다)."""
+    """지금 올라간 모델 버전과 후보 목록·Feast registry를 마지막으로 다시 읽은 시각. 사람이 확인할 때 쓰고 WAS는 부르지 않는다.
+
+    refresh의 age_s가 interval_s보다 훨씬 크거나 consecutive_failures가 쌓이면 오래된 후보 목록·registry를 쓰고 있다.
+    """
     if not app.state.ready:
         raise HTTPException(503, detail="not ready")
-    return {"model_version": app.state.model.version}
+    refresh = getattr(app.state, "refresh", {})
+    return {"model_version": app.state.model.version,
+            "candidates_generated_at": app.state.pool.generated_at,
+            "refresh": {name: status.snapshot() for name, status in refresh.items()}}
 
 
 @app.post("/v1/recommend", response_model=RecommendResponse, summary="추천 피드 한 페이지", responses={

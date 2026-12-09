@@ -103,8 +103,74 @@ class Refresh(unittest.TestCase):
                     await until(lambda: load_store.call_count >= 1)
                     self.assertIs(app.state.store, old)                  # 첫 다시 읽기 실패: 그대로
                     await until(lambda: app.state.store is new)
-                    new.get_feature_service.assert_called_once()        # 읽은 뒤에 바꿔 끼움
+                    new.get_feature_service.assert_called()             # 읽은 뒤에 바꿔 끼움
         asyncio.run(run())
+
+    def test_registry_reload_opens_valkey_before_swap(self):
+        """새 store로 Valkey를 1건 미리 읽은 뒤 바꿔 끼운다. 바꿔 끼운 뒤 첫 요청이 연결을 새로 열지 않는다."""
+        old, new = MagicMock(name="old"), MagicMock(name="new")
+        app = state(Source(articles("a")), store=old)
+        seen = []
+        new.get_online_features.side_effect = lambda **kw: seen.append(app.state.store) or MagicMock()
+
+        async def run():
+            async with refresh.running(app, MagicMock(return_value=new), LOG, candidates_s=60, registry_s=0.02):
+                await until(lambda: app.state.store is new)
+            self.assertIs(seen[0], old)                          # 미리 읽을 때는 아직 쓰던 store
+            rows = new.get_online_features.call_args_list[0].kwargs["entity_rows"]
+            self.assertEqual([(r["reader_id"], r["article_id"]) for r in rows],
+                             [(refresh.WARMUP_READER, refresh.WARMUP_ARTICLE)])
+            old.get_online_features.assert_not_called()
+        asyncio.run(run())
+
+    def test_registry_reload_swaps_even_if_valkey_warmup_fails(self):
+        old, new = MagicMock(name="old"), MagicMock(name="new")
+        new.get_online_features.side_effect = ConnectionError("valkey down")
+        app = state(Source(articles("a")), store=old)
+
+        async def run():
+            with self.assertLogs("test.refresh", "WARNING") as logs:
+                async with refresh.running(app, MagicMock(return_value=new), LOG, candidates_s=60, registry_s=0.02):
+                    await until(lambda: app.state.store is new)
+            self.assertIn("Valkey 연결을 미리 열지 못했다", "".join(logs.output))
+            self.assertEqual(app.state.refresh["registry"].failures, 0)
+        asyncio.run(run())
+
+    def test_status_counts_consecutive_failures_and_logs_them(self):
+        """다시 읽기가 계속 실패하면 연속 실패 수가 쌓이고 로그·상태에 나온다. 성공하면 0으로 돌아간다."""
+        load_store = MagicMock(side_effect=[RuntimeError("gcs down")] * 3 + [MagicMock()] * 100)
+        app = state(Source(articles("a")), store=MagicMock())
+
+        async def run():
+            with self.assertLogs("test.refresh", "ERROR") as logs:
+                async with refresh.running(app, load_store, LOG, candidates_s=60, registry_s=0.02, retry_s=0.02):
+                    status = app.state.refresh["registry"]
+                    started = status.last_success
+                    self.assertIsNotNone(started)                # 시작 때 읽기 성공
+                    await until(lambda: status.failures == 3)
+                    snap = status.snapshot()
+                    self.assertEqual(snap["consecutive_failures"], 3)
+                    self.assertEqual(snap["interval_s"], 0.02)
+                    self.assertGreaterEqual(snap["age_s"], 0)
+                    await until(lambda: status.failures == 0 and status.last_success > started)
+            out = "".join(logs.output)
+            self.assertIn("Feast registry 다시 읽기 실패(연속 1번", out)
+            self.assertIn("Feast registry 다시 읽기 실패(연속 3번", out)
+            self.assertEqual(logs.records[-1].consecutive_failures, 3)     # JSON 로그 field
+            self.assertEqual(logs.records[-1].refresh_job, "Feast registry")
+        asyncio.run(run())
+
+    def test_status_snapshot_values(self):
+        now = [1_000.0]
+        status = refresh.Status(600, clock=lambda: now[0])
+        self.assertEqual(status.snapshot(), {"last_success_at": None, "age_s": None, "consecutive_failures": 0,
+                                             "interval_s": 600})
+        status.succeeded()
+        now[0] += 3600
+        status.failed()
+        status.failed()
+        self.assertEqual(status.snapshot(), {"last_success_at": "1970-01-01T00:16:40+00:00", "age_s": 3600.0,
+                                             "consecutive_failures": 2, "interval_s": 600})
 
     def test_shutdown_cancels_tasks(self):
         app = state(Source(articles("a")), store=MagicMock())
@@ -166,6 +232,34 @@ class Lifespan(unittest.TestCase):
                     self.assertTrue(A.app.state.ready)
                     self.assertEqual(source.calls, 1)
                     store.get_feature_service.assert_called_once()
+        asyncio.run(start())
+
+    def test_readyz_waits_for_first_candidates(self):
+        """후보 목록 첫 읽기가 실패하면 /readyz는 503이다. 백그라운드 다시 읽기가 성공하면 200이 된다."""
+        from functools import partial
+        from fastapi import HTTPException
+        source = Source(OSError("gcs down"), articles("a"))
+        model = MagicMock(version="v")
+
+        async def start():
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(A, "load_store", return_value=MagicMock()))
+                stack.enter_context(patch.object(A, "CandidatePool", lambda: R.CandidatePool("x", reader=source)))
+                stack.enter_context(patch.object(A, "running", partial(refresh.running, retry_s=0.02)))
+                for name in ("Model", "load_router"):
+                    if hasattr(A, name):
+                        stack.enter_context(patch.object(A, name, return_value=model))
+                stack.enter_context(self.assertLogs("uvicorn.error", "ERROR"))
+                async with A.lifespan(A.app):
+                    self.assertTrue(A.app.state.ready)               # 모델·registry는 읽었다
+                    with self.assertRaises(HTTPException) as caught:
+                        A.readyz()
+                    self.assertEqual((caught.exception.status_code, caught.exception.detail), (503, "not ready"))
+                    await until(lambda: A.app.state.pool.loaded_at is not None)
+                    self.assertEqual(A.readyz(), {"status": "ready", "model_version": "v"})
+                    info = A.model_version()
+                    self.assertEqual(info["refresh"]["candidates"]["consecutive_failures"], 0)
+                    self.assertIsNotNone(info["refresh"]["registry"]["last_success_at"])
         asyncio.run(start())
 
     def test_load_store_sets_registry_ttl_zero(self):
