@@ -37,10 +37,13 @@ class Model:
             if not tracking:
                 raise RuntimeError("MODEL_URI를 쓰려면 MLFLOW_TRACKING_URI가 필요하다")
             mlflow.set_tracking_uri(tracking)
-            loaded = mlflow.lightgbm.load_model(self.uri)
+            # alias를 버전으로 한 번만 바꾸고 그 버전을 읽는다. alias URI를 그대로 읽고 버전을 따로 조회하면
+            # 두 호출 사이에 train_lgbm이 alias를 옮겼을 때 읽은 모델과 model_version이 달라진다.
+            # self.uri(원래 alias URI)는 그대로 둔다. serving/ab.py load_router가 uri_alias(self.uri)로 비교한다.
+            load_uri, self.version = self._resolve(MlflowClient())
+            loaded = mlflow.lightgbm.load_model(load_uri)
             # sklearn 방식으로 등록한 모델은 predict가 확률이 아니라 0/1이라 안의 Booster를 쓴다.
             self.model = loaded if isinstance(loaded, lgb.Booster) else loaded.booster_
-            self.version = self._mlflow_version(MlflowClient())
         elif self.source.startswith("gs://"):
             # MLflow 서버가 뜨기 전의 임시 경로. 버전은 GCS 객체 generation이다(덮어쓰면 바뀐다).
             text, generation = read_gcs(self.source)
@@ -57,13 +60,19 @@ class Model:
         if self.model.feature_name() != feature_names():
             raise RuntimeError("모델 feature 이름·순서가 serving/features.py와 다르다")
 
-    def _mlflow_version(self, client) -> str:
+    def _resolve(self, client) -> tuple[str, str]:
+        """(읽을 URI, model_version). models:/pctr@champion → (models:/pctr/7, pctr@7).
+
+        alias가 없으면(models:/pctr/5 같은 버전 고정) URI를 그대로 읽고 model_version도 URI 그대로다.
+        alias가 MLflow에 없으면 get_model_version_by_alias가 MlflowException(RESOURCE_DOES_NOT_EXIST)을 낸다.
+        mlflow.lightgbm.load_model(alias URI)도 안에서 같은 호출을 하므로 serving/ab.py is_missing_alias 판단은 같다.
+        """
         text = self.uri.removeprefix("models:/")
         if "@" in text:
             name, alias = text.split("@", 1)
             mv = client.get_model_version_by_alias(name, alias)
-            return f"{name}@{mv.version}"
-        return self.uri
+            return f"models:/{name}/{mv.version}", f"{name}@{mv.version}"
+        return self.uri, self.uri
 
     def predict(self, matrix: np.ndarray) -> np.ndarray:
         return self.model.predict(matrix)
