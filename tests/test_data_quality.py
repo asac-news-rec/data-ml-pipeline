@@ -131,6 +131,19 @@ class CollectionStopped(unittest.TestCase):
         self.assertIn("Clear", Q.collection_stopped(df))
         self.assertIn("Clear", Q.collection_stopped(df.iloc[0:0]))
 
+    def test_missing_read_columns_are_stopped_not_keyerror(self):
+        """reader_id·article_id·split·label이 없으면 KeyError(종료 코드 1, 재시도) 대신 이유를 돌려준다."""
+        for cols in (["reader_id"], ["article_id"], ["reader_id", "article_id"], ["split"], ["label"]):
+            df = frame().drop(columns=cols)
+            reason = Q.collection_stopped(df)
+            self.assertIn("열이 없다", reason)
+            for col in cols:
+                self.assertIn(col, reason)
+            with redirect_stdout(io.StringIO()) as out, self.assertRaises(Q.DataQualityError):
+                Q.check(df, SMALL)
+            self.assertIn("데이터 품질 실패: training set에", out.getvalue())
+        self.assertIsNone(Q.missing_columns(frame()))
+
     def test_zero_train_clicks_with_recent_clicks_is_not_stopped(self):
         df = frame()
         df.loc[df["split"] == "train", "label"] = 0
@@ -177,6 +190,7 @@ class BuildStopsBeforeFeatures(unittest.TestCase):
         self.assertEqual(self.stop(stopped)[0], Q.EXIT_CODE)
         self.assertEqual(self.stop(stopped.iloc[0:0])[0], Q.EXIT_CODE)   # 학습 창 전체 impression 0건
         self.assertEqual(self.stop(df[df["split"] == "valid"])[0], 99)
+        self.assertEqual(self.stop(df.drop(columns=["article_id"]))[0], Q.EXIT_CODE)   # 형식 변경
 
 
 class TrainStopsBeforeMlflow(unittest.TestCase):
@@ -222,6 +236,12 @@ class TrainStopsBeforeMlflow(unittest.TestCase):
         code, out = self.run_main(df, min_clicks=20)
         self.assertEqual(code, Q.EXIT_CODE)
         self.assertIn("클릭 로그 일부", out)
+
+    def test_missing_reader_or_article_column_exits_97(self):
+        for col in ("reader_id", "article_id", "split"):
+            code, out = self.run_main(frame(n=200, valid=80, ctr=0.1).drop(columns=[col]), min_clicks=1)
+            self.assertEqual(code, Q.EXIT_CODE)
+            self.assertIn(f"데이터 품질 실패: training set에 {col} 열이 없다", out)
 
     def test_low_but_nonzero_clicks_still_skip(self):
         df = frame(n=200, valid=80, ctr=0.05)   # valid 클릭 4건: 정상적인 저트래픽

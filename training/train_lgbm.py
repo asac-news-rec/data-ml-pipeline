@@ -192,6 +192,11 @@ def main() -> None:
     args = parser.parse_args()
 
     df = pd.read_parquet(args.training_set)
+    # split·label·reader_id·article_id가 없으면 아래에서 KeyError(종료 코드 1, 재시도)로 끝나지 않게 97로 멈춘다.
+    missing = None if args.skip_quality_check else data_quality.missing_columns(df)
+    if missing:
+        print(f"데이터 품질 실패: {missing}")
+        sys.exit(DATA_QUALITY_FAILED)
     if not {"train", "valid"} <= set(df["split"]):
         raise SystemExit(f"split에 train/valid가 없다: {df['split'].value_counts().to_dict()}")
 

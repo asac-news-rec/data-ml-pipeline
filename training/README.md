@@ -119,10 +119,13 @@ GROUP BY 1, 2 ORDER BY 1, 2
 0. 설정 불일치(`config_mismatch`): `build_training_set.py`가 BigQuery 조회 전에 본다. 아래 기준값은 `train_include_simulator=true`로 잰 값이라(`BASELINE_INCLUDE_SIMULATOR = True`), Variable이 지워지거나 `false`가 되면 기준이 맞지 않는다는 이유로 바로 멈춘다(BigQuery·Feast 조회 없음, Slack 하루 1번).
    이 검사가 없으면 `false`일 때 결과가 날마다 갈린다. 운영 BigQuery로 실제 독자만 다시 재 보니 12/7·12/8·12/9 실행의 valid 클릭이 0·1·20건이라 97(「clean.actions 적재가 멈췄는지 본다」라는 틀린 이유)·99(알림 없는 skip)·99로 끝났다.
 1. 수집 중단(`collection_stopped`): 클릭 부족 검사(99)보다 먼저 본다. `build_training_set.py`(Feast 조회 전)와 `train_lgbm.py`가 같은 함수를 쓴다.
+   먼저 읽을 열(`READ_COLUMNS`: `split`·`label`·`reader_id`·`article_id`)이 있는지 본다. 없으면 `KeyError`(종료 코드 1, retries만큼 BigQuery·Feast 재조회) 대신 `training set에 ... 열이 없다` 이유로 97이다. `train_lgbm.py`는 parquet을 읽은 직후, `check`도 첫 줄에서 같은 함수(`missing_columns`)로 본다.
    valid 구간(최근 24시간)에 impression이 0건이면 `clean.served` 적재, 클릭이 0건이면 `clean.actions` 적재가 멈춘 것으로 본다.
    valid impression이 평소만큼(`min_valid_rows` 3,000건 이상) 있는데 클릭 비율이 `min_ctr`(1%)보다 낮으면 클릭 로그 일부가 끊긴 것으로 본다. 이 검사가 99 뒤에만 있으면 valid 클릭이 1~19건일 때 99(skip)로 알림 없이 넘어간다.
    impression도 적고 클릭이 1건이라도 있으면 정상적인 저트래픽이라 기존대로 99(skip)다. train 구간만 클릭이 0건이어도 99다(최근 로그는 들어오고 있다).
 2. 품질 기준(`check`): 클릭 부족 검사(99)를 통과한 뒤, 학습 전에 아래 표 기준을 본다. 하나라도 벗어나면 `DataQualityError`로 멈춘다.
+
+⚠️ `train_include_simulator=true`인 동안은 **실제 독자 경로(frontend → 로깅 서버)만 멈춘 경우를 잡지 못한다.** 가상 독자(`ingest/simulate_readers.py`)는 로깅 서버를 거치지 않고 GCS에 직접 쓰므로, 실제 독자 로그가 끊겨도 valid impression(약 7,000~8,700건)과 클릭 비율(3~4%대)이 거의 그대로라 세 검사를 모두 통과한다. 실제 독자 valid 클릭은 지금도 12/7·12/8·12/9 실행에서 0·1·20건뿐이다. 이 검사가 잡는 수집 중단은 두 경로가 함께 지나는 구간(GCS → `load_raw` → `clean_events` → BigQuery)이 멈추거나 가상 독자 쓰기까지 같이 멈춘 경우다.
 
 - `dags/train_pctr.py`의 `TrainPodOperator`가 종료 코드 97을 `AirflowFailException`으로 바꾼다. 같은 데이터라 다시 돌려도 같으므로 `retries=2`가 남아도 재시도하지 않고(BigQuery·Feast 조회를 반복하지 않는다) 바로 failed가 되고 Slack 알림이 한 번 간다.
 - `train_result`는 upstream_failed가 되어 DAG run이 failed로 남는다.

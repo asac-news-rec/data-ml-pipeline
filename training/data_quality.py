@@ -3,7 +3,8 @@
 training/train_lgbm.py가 parquet을 읽은 직후 부른다. 두 단계다.
   0. config_mismatch: training/build_training_set.py가 BigQuery 조회 전에 본다. 기준값은 가상 독자 포함 기준이라,
      train_include_simulator가 그와 다르면 기준이 맞지 않는다는 이유로 바로 멈춘다.
-  1. collection_stopped: 클릭 부족 검사(99, skip)보다 먼저. valid 구간 impression·클릭이 0건이면 수집 중단,
+  1. collection_stopped: 클릭 부족 검사(99, skip)보다 먼저. 읽을 열(READ_COLUMNS)이 없으면 형식 변경,
+     valid 구간 impression·클릭이 0건이면 수집 중단,
      valid impression은 평소만큼 있는데 클릭 비율이 하한보다 낮으면 클릭 로그 일부 끊김이다.
      training/build_training_set.py도 training set을 만들기 전에 같은 함수로 본다.
   2. check: 클릭 부족 검사 뒤, 학습 전. 기준을 하나라도 벗어나면 DataQualityError를 낸다.
@@ -27,6 +28,9 @@ from serving.matrix import is_missing  # noqa: E402  (학습 행렬과 같은 �
 
 # 비어 있으면 안 되는 열. 상류(clean.served·Feast)가 깨진 것이다.
 REQUIRED = ["reader_id", "article_id", "event_timestamp", "label", "split", "position", "hour"]
+# collection_stopped·measure가 바로 읽는 열. 없으면 KeyError(종료 코드 1, retries만큼 재시도)가 아니라 97로 멈춘다.
+# build_training_set.py의 entity(Feast 조회 전)에도 있는 열만 둔다. hour 등은 problems()가 "열이 없다"로 잡는다.
+READ_COLUMNS = ["split", "label", "reader_id", "article_id"]
 # 피처 열별 null 비율 상한. hist_clicks·hist_exposures·already_*는 null이 '0번'이라 검사하지 않는다.
 MAX_NULL = {
     # 기사 피처(article_profile). 8번 모두 0~0.04%였다. 기사 임베딩·메타가 빠지면 커진다.
@@ -70,6 +74,15 @@ def config_mismatch(include_simulator: bool) -> str | None:
             "그 설정으로 기준을 다시 재서 Limits와 BASELINE_INCLUDE_SIMULATOR를 고친다")
 
 
+def missing_columns(df: pd.DataFrame) -> str | None:
+    """READ_COLUMNS 중 없는 열이 있으면 이유를, 다 있으면 None을 돌려준다."""
+    missing = [c for c in READ_COLUMNS if c not in df]
+    if not missing:
+        return None
+    return (f"training set에 {', '.join(missing)} 열이 없다. training/build_training_set.py의 QUERY·entity_frame "
+            "출력 형식이 바뀌었는지 본다")
+
+
 def collection_stopped(df: pd.DataFrame, limits: Limits | None = None) -> str | None:
     """로그 수집이 멈췄으면 이유를, 아니면 None을 돌려준다.
 
@@ -80,6 +93,9 @@ def collection_stopped(df: pd.DataFrame, limits: Limits | None = None) -> str | 
     train 구간만 클릭이 0건이면 None이다. 최근 로그는 들어오고 있다(예: 서비스를 막 시작함).
     """
     limits = limits or Limits()
+    missing = missing_columns(df)
+    if missing:
+        return missing
     valid = df["split"] == "valid"
     if not valid.any():
         return f"valid 구간(최근 24시간) impression이 0건이다. clean.served 적재가 멈췄는지 본다. {UPSTREAM_LATE}"
@@ -147,6 +163,10 @@ def problems(df: pd.DataFrame, stats: dict, limits: Limits) -> list[str]:
 def check(df: pd.DataFrame, limits: Limits | None = None) -> dict:
     """측정값을 출력하고, 기준을 벗어나면 이유를 모두 출력한 뒤 DataQualityError를 낸다."""
     limits = limits or Limits()
+    missing = missing_columns(df)
+    if missing:   # measure()가 바로 읽으므로 KeyError 전에 멈춘다
+        print(f"데이터 품질 실패: {missing}")
+        raise DataQualityError(f"training set이 품질 기준을 벗어나 학습하지 않는다: {missing}")
     stats = measure(df)
     print("데이터 품질: " + ", ".join(
         f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v:,}" for k, v in stats.items()))
