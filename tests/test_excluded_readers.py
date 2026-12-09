@@ -69,8 +69,13 @@ class ReadIds(unittest.TestCase):
 
     def test_merge_only_inserts_new_readers(self):
         self.assertIn("WHEN NOT MATCHED THEN", E.MERGE)
-        self.assertNotIn("WHEN MATCHED", E.MERGE)
         self.assertIn("CREATE TABLE IF NOT EXISTS", E.DDL)
+        # 이미 있는 독자는 reason을 '수집기'로 다시 등록할 때만 바꾸고, 그 밖에는 처음 reason을 남긴다
+        matched = [l for l in E.MERGE.splitlines() if l.startswith("WHEN MATCHED")]
+        self.assertEqual(matched, ["WHEN MATCHED AND STARTS_WITH(@reason, '수집기') "
+                                   "AND NOT STARTS_WITH(t.reason, '수집기') THEN"])
+        self.assertIn("UPDATE SET reason = CONCAT(@reason, ' (이전: ', t.reason, ')')", E.MERGE)
+        self.assertNotIn("DELETE", E.MERGE)
 
 
 if __name__ == "__main__":

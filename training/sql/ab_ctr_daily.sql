@@ -11,7 +11,9 @@
 -- {이름}은 training/ab_report.py가 표 경로로 바꾼다. @이름은 쿼리 매개변수다.
 --   @first_date, @last_date  집계할 served_date 범위(KST 날짜, served 파티션)
 --   @action_last_date        클릭을 볼 마지막 event_date(KST). 기본은 @last_date 다음 날이다.
---                            로깅 서버는 노출 뒤 24시간 안의 action만 받는다(frontend logging_service/schema.py).
+--                            로깅 서버는 받은 시각 앞 24시간~뒤 5분 안의 event_time만 받는다(frontend logging_service/schema.py
+--                            timestamp()). 노출 시각 기준 제한은 없다. 그래서 clicks는 '노출 날짜 다음 날까지 일어난 클릭'이다.
+--                            @action_last_date 다음 날이 끝나고 clean_events가 따라잡으면(+ 몇 시간) 그 범위의 clicks는 더 바뀌지 않는다.
 -- 결과: date(KST), segment, model_version, impressions, clicks, ctr, readers.
 --   model_version NULL = 그 행을 남긴 backend가 model_version을 보내지 않았다(backend #30 머지 전 등).
 --

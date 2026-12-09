@@ -70,7 +70,7 @@ GCP_PROJECT_ID=final-project-513508 python training/excluded_readers.py \
   --reason "12/1 부하 시험(infra #91)" k6-...-exclusions-v2.json
 ```
 
-같은 독자는 다시 넣지 않는다. 표가 없으면 만든다. 학습 쿼리는 이 표를 읽으므로, 처음 배포 전에 한 번 만들어 둬야 한다.
+같은 독자는 다시 넣지 않고 처음 reason을 남긴다. 예외로, 이미 있는 독자를 `--reason "수집기 ..."`로 다시 등록하면 reason만 `수집기 ... (이전: <옛 reason>)`으로 바꾼다(부하 시험 독자를 나중에 수집기로 쓰는 경우). 표가 없으면 만든다. 학습 쿼리는 이 표를 읽으므로, 처음 배포 전에 한 번 만들어 둬야 한다.
 
 ⚠️ 수집기 독자는 **수집을 시작하기 전에** 이 표에 등록한다. 이때 `--reason`은 **`수집기`로 시작**한다(예: `--reason "수집기 12/9 관심사 독자(frontend #75)"`). 학습은 reason과 상관없이 모두 빼지만, 아래 모델별 CTR 표는 이 규칙으로 수집기 독자를 `collector`로 센다. 수집기 조건(`source='simulator'` action)은 action이 한 번도 없는 독자(노출만 받고 action 전송 실패)를 잡지 못한다. 그런 독자의 노출은 label=0으로 학습에 들어간다. 목록 파일의 `reader_ids`가 비어 있으면(실패한 시험) 아무것도 쓰지 않고 끝난다.
 
@@ -138,9 +138,11 @@ GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --dry-run  # �
 
 결과 열은 `date`, `segment`, `model_version`, `impressions`, `clicks`, `ctr`, `readers`(그 날 노출을 받은 독자 수)다.
 
+`clicks`는 노출 날짜부터 `--end-date` 다음 날(KST)까지 일어난 `article_open`만 센다. 로깅 서버는 받은 시각 앞 24시간 안의 `event_time`을 받으므로(frontend `logging_service/schema.py` `timestamp()`), `--end-date` 다다음 날 0시(KST)가 지나고 `clean_events`가 따라잡기(매시 실행, lookback 3시간) 전까지는 어느 날 행이든 `clicks`가 늘어날 수 있다(마지막 날 행이 가장 크게). 그 뒤 같은 인자로 다시 돌리면 값이 같다.
+
 ⚠️ 이 표는 **모델 버전별 관측 CTR**이다. A/B 효과가 아니다. 지금은 독자를 무작위로 나눈 기록(`ab_arm`)이 `clean.served`에 없다. 그래서 같은 날 두 `model_version`이 보여도 champion이 바뀐 시각 앞뒤의 노출이라 시간대와 독자가 다르다. `ab_arm`이 기록되기 전에는 두 행의 CTR 차이를 모델 효과로 해석하지 않는다.
 
-읽는 바이트(운영, 2026-12-08 dry run): 7일(`--end-date 2026-12-08`) 전체 쿼리 **17,921,533 bytes(17.1 MiB)**. 그중 `collector_readers`(`clean.actions` 전체 이력, 날짜 하한 없음)만 dry run하면 **3,388,758 bytes(3.2 MiB)**다. `collector_readers`는 actions가 쌓이는 만큼 늘어난다. Looker Studio는 대시보드를 열거나 기간을 바꿀 때마다 다시 실행하므로, 연결 전에 `--dry-run`으로 다시 확인한다.
+읽는 바이트(운영 dry run): 7일 전체 쿼리는 12/8(`--end-date 2026-12-08`) **17,921,533 bytes(17.1 MiB)**, 12/9 **20,362,102 bytes(19.4 MiB)**다. 그중 `collector_readers`(`clean.actions` 전체 이력, 날짜 하한 없음)만 dry run하면 12/8 **3,388,758 bytes(3.2 MiB)**, 12/9 **3,877,333 bytes(3.7 MiB)**다(12/9 `clean.actions` 68,567행, 11/24~12/9). `collector_readers`는 actions가 쌓이는 만큼 늘어난다(12/8→12/9 약 0.5 MB). 1회 20 MB면 1 TiB의 약 0.002%라서, Looker Studio가 대시보드를 열 때마다 다시 실행해도 지금 규모에서는 비용 문제가 없다. `collector_readers`가 커지면 수집기 독자를 작은 표로 미리 만들어 두고 그 표를 읽게 바꾼다. Looker Studio 연결 전에 `--dry-run`으로 다시 확인한다.
 
 ### A/B arm
 

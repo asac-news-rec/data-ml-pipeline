@@ -79,6 +79,8 @@ def run_query(served, actions, excluded):
     q = re.sub(r"@(\w+)", r":\1", q)
     db = sqlite3.connect(":memory:")
     db.create_function("SAFE_DIVIDE", 2, lambda a, b: None if not b else a / b)
+    # SQLite 내장 IF()는 3.48부터다. Ubuntu 24.04 기본(3.45)·3.46에서도 돌도록 직접 등록한다.
+    db.create_function("IF", 3, lambda c, a, b: a if c else b)
     db.create_aggregate("COUNTIF", 1, CountIf)
     db.create_aggregate("LOGICAL_OR", 1, LogicalOr)
     db.create_function("STARTS_WITH", 2, lambda s, p: None if s is None else s.startswith(p))
