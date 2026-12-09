@@ -2,7 +2,7 @@ name: Claude Code PR Review
 
 on:
   pull_request:
-    # synchronize: PR에 커밋이 push될 때마다 다시 리뷰한다.
+    # synchronize: PR에 커밋이 push될 때마다 다시 리뷰한다. 이해도 확인 질문은 synchronize 때 달지 않는다(#104).
     types: [opened, synchronize, reopened, ready_for_review]
 
 # 커밋이 연달아 push되면 앞 리뷰를 취소한다. 리뷰는 늘 PR 전체를 보므로 취소돼도 빠지는 변경이 없다.
@@ -63,7 +63,7 @@ jobs:
             - Good question targets include behavior changes, edge cases, failure modes, state transitions, data contracts, rollout/rollback impact, and operational assumptions.
             - Do not ask generic best-practice trivia. Questions must be grounded in the actual PR diff.
             - Do not include the answer in the comment.
-            - On "synchronize", add understanding-check questions only for core logic that has no earlier question.
+            - If the event is "synchronize", do not add any understanding-check questions; review only for bugs and risks in the new commits.
             - If the PR is trivial, docs-only, formatting-only, or mechanically obvious, do not add understanding-check comments.
             - Prefix each understanding-check inline comment with "이해도 확인:".
             - The author is expected to answer in the same inline thread, validate the answer with a local agent if needed, and then resolve the thread.
