@@ -88,7 +88,10 @@ def tune(base: dict, x_fit: np.ndarray, y_fit: np.ndarray, x_eval: np.ndarray, y
     # 0번 trial은 pruning되지 않는다.
     study.enqueue_trial({k: base.get(k, LGBM_DEFAULTS.get(k)) for k in TUNED})
     start = time.monotonic()
-    study.optimize(objective, n_trials=trials, timeout=timeout_s, gc_after_trial=True)
+    # catch: trial 하나의 예외(Optuna 기본 catch=()는 다시 던진다)로 학습 전체가 죽지 않게 한다. 예외가 난 trial은
+    # Optuna가 FAIL로 남기고 WARNING 로그(파라미터·예외)를 찍은 뒤 다음 trial로 간다. 끝난 trial이 없으면 아래 None 경로로
+    # train_lgbm.py가 이미 학습한 기본 파라미터 모델을 저장·등록한다. 커널 OOMKill(종료 코드 137)은 막지 못한다.
+    study.optimize(objective, n_trials=trials, timeout=timeout_s, gc_after_trial=True, catch=(Exception,))
     seconds = time.monotonic() - start
 
     # 첫 trial 전에 멈추면 enqueue한 0번 trial이 WAITING으로 남는다. 돌지 않은 trial은 세지 않는다.
@@ -100,13 +103,14 @@ def tune(base: dict, x_fit: np.ndarray, y_fit: np.ndarray, x_eval: np.ndarray, y
         "hpo_trials": len(ran),
         "hpo_complete": complete,
         "hpo_pruned": states.count(optuna.trial.TrialState.PRUNED),
+        "hpo_failed": states.count(optuna.trial.TrialState.FAIL),
         "hpo_seconds": round(seconds, 1),
         "hpo_best_calib_auc": float(study.best_value) if complete else float("nan"),
         "hpo_default_calib_auc": float(first.value) if first and first.value is not None else float("nan"),
         "hpo_best_trial": study.best_trial.number if complete else -1,
     }
     if not complete:
-        # 끝난 trial이 없으면(제한 시간이 첫 trial 전에 지남 등) study.best_*가 예외를 낸다.
+        # 끝난 trial이 없으면(제한 시간이 첫 trial 전에 지남, 모든 trial이 예외로 FAIL 등) study.best_*가 예외를 낸다.
         # None을 돌려주고 train_lgbm.py는 기본 파라미터 모델을 그대로 쓴다.
         return None, summary
     return base | study.best_params | {"histogram_pool_size": HISTOGRAM_POOL_MB}, summary

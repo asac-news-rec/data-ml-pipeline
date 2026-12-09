@@ -29,12 +29,13 @@ uv run --frozen --extra train python training/train_lgbm.py \
 - 탐색 공간: `num_leaves` 15~255, `learning_rate` 0.01~0.2, `min_data_in_leaf`(= min_child_samples) 10~200, `feature_fraction` 0.1~0.8, `bagging_fraction` 0.5~1.0, `lambda_l1`·`lambda_l2` 1e-8~10. 0번 trial은 기본 파라미터다. MedianPruner는 완료 trial이 5개가 되기 전에는 끊지 않으므로 0번 trial은 pruning되지 않는다.
 - `--hpo-trials`(환경 변수 `HPO_TRIALS`, 기본 20)와 `--hpo-timeout`(`HPO_TIMEOUT_S`, 기본 600초) 중 먼저 닿는 쪽에서 멈춘다. Airflow Variable은 `train_hpo_trials`·`train_hpo_timeout_s`다.
 - **탐색을 끄려면 `HPO_TRIALS=0`(`--hpo-trials 0`)을 쓴다.** `HPO_TIMEOUT_S=0`은 끄는 설정이 아니다. HPO를 켠 상태에서 `HPO_TIMEOUT_S`가 0·음수·`inf`·`nan`이면 학습을 시작하기 전에 argparse 에러(종료 코드 2)로 멈춘다.
-- 끝난 trial이 하나도 없으면(예: 첫 trial 전에 제한 시간이 지남) 예외 없이 기본 파라미터 모델을 저장·등록한다. 이때 metric `hpo_complete`는 0이다.
+- trial 안에서 예외가 나도 학습은 멈추지 않는다(`study.optimize(catch=(Exception,))`). 예외가 난 trial은 `FAIL`로 남고 Optuna WARNING 로그에 파라미터와 예외가 찍히며, metric `hpo_failed`로 센다. 다른 trial은 계속 돈다. Optuna 기본값 `catch=()`면 trial 하나의 예외가 `train_lgbm.py`를 종료 코드 1로 끝내 이미 학습한 기본 모델도 저장·등록되지 않는다. 메모리 초과로 커널이 Pod를 죽이는 경우(OOMKill, 종료 코드 137)는 Python 예외가 아니라 막지 못한다.
+- 끝난 trial이 하나도 없으면(예: 첫 trial 전에 제한 시간이 지남, 모든 trial이 예외로 실패) 예외 없이 기본 파라미터 모델을 저장·등록한다. 이때 metric `hpo_complete`는 0이다.
 - `lgb.Dataset`은 탐색과 기본 학습·재학습 모두 `feature_pre_filter=False`로 만든다(`hpo.DATASET_PARAMS`). 그래서 재학습 모델은 best trial의 calib AUC를 그대로 낸다(12/8 `ts_1207`: 0.808524 = 0.808524. 이 설정 전에는 기본값 True로 다시 만들어 0.801802였다). 기본 모델은 0번 trial과 `lambda_l1`(0 대 1e-8)만 달라 calib AUC가 거의 같다(0.807294 대 0.807327).
 - optuna가 없는 학습 이미지(교체 전)에서는 HPO만 건너뛰고 기본 파라미터로 학습한다. 로그에 "HPO 건너뜀"이 남는다.
 - 가망 없는 trial은 10 round마다 calib AUC를 보고 MedianPruner가 끊는다.
 - 메모리: 행렬을 새로 만들지 않는다(이미 만든 fit·calib을 쓴다). leaf histogram 캐시는 `histogram_pool_size=256`MB로 묶는다. 묶지 않으면 `num_leaves` 255 trial에서 약 400MB가 더 든다.
-- MLflow: 찾은 파라미터는 param으로, `default_valid_auc`(기본 파라미터 모델), `hpo_best_calib_auc`, `hpo_default_calib_auc`, `hpo_trials`·`hpo_complete`·`hpo_pruned`·`hpo_seconds`는 metric으로 남긴다.
+- MLflow: 찾은 파라미터는 param으로, `default_valid_auc`(기본 파라미터 모델), `hpo_best_calib_auc`, `hpo_default_calib_auc`, `hpo_trials`·`hpo_complete`·`hpo_pruned`·`hpo_failed`·`hpo_seconds`는 metric으로 남긴다.
 
 ```bash
 HPO_TRIALS=20 HPO_TIMEOUT_S=600 uv run --frozen --extra train python training/train_lgbm.py \

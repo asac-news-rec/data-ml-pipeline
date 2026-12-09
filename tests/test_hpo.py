@@ -72,6 +72,37 @@ class Tune(unittest.TestCase):
         self.assertEqual((summary["hpo_trials"], summary["hpo_complete"], summary["hpo_best_trial"]), (0, 0, -1))
         self.assertTrue(np.isnan(summary["hpo_best_calib_auc"]))
 
+    def test_failed_trial_does_not_stop_search(self):
+        # trial 1번이 예외를 내도 Optuna가 FAIL로 남기고 나머지 trial을 계속 돈다(catch=(Exception,)).
+        x, y = toy(1500, 4)
+        real = hpo.suggest
+
+        def flaky(trial):
+            if trial.number == 1:
+                raise RuntimeError("trial 1 실패")
+            return real(trial)
+
+        with mock.patch.object(hpo, "suggest", flaky):
+            params, summary = hpo.tune(BASE, x[:1000], y[:1000], x[1000:], y[1000:], rounds=20,
+                                       early_stopping=5, trials=4, timeout_s=60, seed=1)
+        self.assertEqual((summary["hpo_trials"], summary["hpo_failed"]), (4, 1))
+        self.assertEqual(summary["hpo_complete"] + summary["hpo_pruned"], 3)
+        self.assertIsNotNone(params)
+        self.assertNotEqual(summary["hpo_best_trial"], 1)
+
+    def test_all_trials_failing_returns_none(self):
+        x, y = toy(1500, 5)
+
+        def broken(trial):
+            raise RuntimeError("모든 trial 실패")
+
+        with mock.patch.object(hpo, "suggest", broken):
+            params, summary = hpo.tune(BASE, x[:1000], y[:1000], x[1000:], y[1000:], rounds=20,
+                                       early_stopping=5, trials=3, timeout_s=60, seed=1)
+        self.assertIsNone(params)
+        self.assertEqual((summary["hpo_trials"], summary["hpo_failed"], summary["hpo_complete"]), (3, 3, 0))
+        self.assertTrue(np.isnan(summary["hpo_default_calib_auc"]))
+
     def test_retrain_reproduces_search(self):
         # min_data_in_leaf로 쪼갤 수 없는 희소 피처가 있어도 train_lgbm.fit_and_calibrate가 탐색과 같은 Dataset 설정을 써서
         # 0번 trial 파라미터는 0번 trial, 찾은 파라미터는 best trial의 calib AUC를 그대로 낸다.
@@ -173,6 +204,19 @@ class TrainWithHpo(unittest.TestCase):
             _, logged = self.run_main("--hpo-trials", "2")
         metrics = logged["metrics"]
         self.assertEqual(metrics["hpo_complete"], 0)
+        self.assertEqual(metrics["valid_auc"], metrics["default_valid_auc"])
+        self.assertEqual(logged["params"]["learning_rate"], 0.05)
+        self.assertNotIn("histogram_pool_size", logged["params"])
+
+    def test_failing_trials_keep_default_model(self):
+        # trial마다 예외가 나도 학습은 끝까지 가고, 이미 학습한 기본 파라미터 모델을 저장·등록한다
+        def broken(trial):
+            raise RuntimeError("trial 실패")
+
+        with mock.patch.object(hpo, "suggest", broken):
+            _, logged = self.run_main("--hpo-trials", "2")
+        metrics = logged["metrics"]
+        self.assertEqual((metrics["hpo_failed"], metrics["hpo_complete"]), (2, 0))
         self.assertEqual(metrics["valid_auc"], metrics["default_valid_auc"])
         self.assertEqual(logged["params"]["learning_rate"], 0.05)
         self.assertNotIn("histogram_pool_size", logged["params"])
