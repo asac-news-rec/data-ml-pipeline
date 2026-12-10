@@ -17,6 +17,10 @@ from .recommend import REFRESH_S as CANDIDATES_REFRESH_S
 
 REGISTRY_REFRESH_S = int(os.environ.get("FEAST_REGISTRY_REFRESH_S", "600"))
 RETRY_S = int(os.environ.get("REFRESH_RETRY_S", "30"))
+# 시작할 때 Valkey 연결을 미리 여는 데 기다리는 상한(초). feature_store.gcp.yaml의 connection_string에는
+# socket_connect_timeout이 없어, 패킷이 응답 없이 버려지면 OS TCP 연결 시간 초과(Linux 약 2분)까지 기다린다.
+# lifespan의 yield 전이라 그동안 /healthz도 응답하지 않으므로 liveness(30초 뒤부터 20초 간격 3번)보다 짧게 둔다.
+WARMUP_TIMEOUT_S = float(os.environ.get("VALKEY_WARMUP_TIMEOUT_S", "5"))
 # Valkey 연결을 미리 열 때 읽는 키. 없는 독자·기사라 피처는 비어 오고, 연결과 조회 경로만 한 번 탄다.
 WARMUP_READER = "warmup"
 WARMUP_ARTICLE = "news-" + "0" * 32
@@ -85,7 +89,8 @@ def warm_online(store) -> None:
 
 @asynccontextmanager
 async def running(app, load_store: Callable, logger, candidates_s: float = CANDIDATES_REFRESH_S,
-                  registry_s: float = REGISTRY_REFRESH_S, retry_s: float = RETRY_S):
+                  registry_s: float = REGISTRY_REFRESH_S, retry_s: float = RETRY_S,
+                  warmup_timeout_s: float = WARMUP_TIMEOUT_S):
     """시작할 때 후보 목록과 registry를 한 번 읽고 Valkey 연결을 미리 연 뒤, 서버가 도는 동안 주기 갱신 작업 2개를 띄운다."""
     candidates, registry = Status(candidates_s), Status(registry_s)
     app.state.refresh = {"candidates": candidates, "registry": registry}
@@ -109,7 +114,10 @@ async def running(app, load_store: Callable, logger, candidates_s: float = CANDI
             raise
         try:
             # lifespan의 yield 전이라 첫 요청 전에 Valkey 연결을 연다. 안 하면 첫 /v1/recommend가 연결을 연다.
-            await asyncio.to_thread(warm_online, app.state.store)
+            # warmup_timeout_s초가 지나면 기다리지 않고 띄운다. 스레드는 연결 시간 초과까지 계속 돌다가 끝난다.
+            await asyncio.wait_for(asyncio.to_thread(warm_online, app.state.store), warmup_timeout_s)
+        except TimeoutError:
+            logger.warning("시작할 때 Valkey 연결을 %s초 안에 열지 못했다. 기다리지 않고 띄운다", warmup_timeout_s)
         except Exception:
             # Valkey 장애로 시작을 막지 않는다. 요청이 들어오면 그때 연결을 다시 시도한다.
             logger.warning("시작할 때 Valkey 연결을 미리 열지 못했다. 그대로 띄운다", exc_info=True)

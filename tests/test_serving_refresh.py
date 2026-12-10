@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import threading
 import time
 from contextlib import ExitStack
 import unittest
@@ -148,6 +149,26 @@ class Refresh(unittest.TestCase):
                     self.assertIs(app.state.store, store)
                     self.assertEqual(app.state.refresh["registry"].failures, 0)
             self.assertIn("시작할 때 Valkey 연결을 미리 열지 못했다", "".join(logs.output))
+        asyncio.run(run())
+
+    def test_startup_valkey_warmup_is_bounded(self):
+        """Valkey 연결이 응답 없이 걸려도 warmup_timeout_s초 뒤 요청을 받기 시작한다."""
+        release = threading.Event()
+        store = MagicMock(name="store")
+        store.get_online_features.side_effect = lambda **_: release.wait(5)
+        app = state(Source(articles("a")), store=store)
+
+        async def run():
+            started = time.monotonic()
+            try:
+                with self.assertLogs("test.refresh", "WARNING") as logs:
+                    async with refresh.running(app, MagicMock(), LOG, candidates_s=60, registry_s=60,
+                                               warmup_timeout_s=0.05):
+                        self.assertLess(time.monotonic() - started, 1)
+                        self.assertEqual(app.state.refresh["registry"].failures, 0)
+            finally:
+                release.set()   # 걸린 스레드를 풀어 asyncio.run이 끝나게 한다
+            self.assertIn("0.05초 안에 열지 못했다", "".join(logs.output))
         asyncio.run(run())
 
     def test_registry_reload_swaps_even_if_valkey_warmup_fails(self):
