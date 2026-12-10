@@ -8,10 +8,16 @@ TRAIN_INCLUDE_SIMULATOR)와 같은 Feast point-in-time join으로 만든다. 입
 
 경과일: impression served_at - 모델 버전 creation_timestamp를 24시간 단위로 내림한 값이다.
 training/train_lgbm.py가 champion 나이(age_days)를 재는 방법과 같다. 0 = 만들어진 뒤 첫 24시간.
+학습 데이터 끝(served < TRAIN_END - label wait)이 아니라 등록 시각 기준이다. dags/train_pctr.py는 TRAIN_END가
+02:30 KST(data_interval_end)라 학습 데이터가 23:30 KST에 끝나고 02:3x에 등록되므로, 0일은 학습 데이터 끝
+약 3시간 뒤부터다. 늦게 다시 돌리거나 예전 run을 다시 등록한 버전은 그만큼 경과일이 데이터 나이보다 작게 잡힌다.
 같은 행에서 그때 가장 최근 버전(fresh)의 AUC도 같이 재서 차이(delta_auc)를 낸다. 날마다 데이터가 달라
 AUC 절대값이 흔들리므로, 같은 행끼리 비교한 delta_auc를 기준으로 본다.
-fresh 후보는 --versions와 상관없이 등록된 전체 버전 중 학습 valid AUC >= --min-auc인 버전이다
-(training/train_lgbm.py should_promote가 champion으로 고를 수 있는 버전). --versions는 표에 낼 버전만 정한다.
+fresh 후보는 --versions와 상관없이 등록된 전체 버전 중 학습 valid AUC >= --min-auc인 버전이다.
+fresh는 "품질 하한만 넘으면 매일 새 버전으로 바꾸는" 경우다. training/train_lgbm.py should_promote의
+champion AUC 비교·max_auc_drop은 반영하지 않아 실제 champion과 다를 수 있다(새 버전이 champion보다 낮아
+교체되지 않은 구간). 그래서 delta_auc는 "그때 가장 최근 버전 대신 이 버전을 계속 썼을 때의 AUC 차이"다.
+--versions는 표에 낼 버전만 정한다.
 
 --eval-set 캐시는 생성 조건을 parquet schema metadata에 함께 넣어 한 파일로 원자적으로 저장하고,
 다시 쓸 때 지금 조건과 다르면 멈춘다. --eval-set을 쓰면 --start·--end가 필요하다.
@@ -158,6 +164,8 @@ def freshness_table(df: pd.DataFrame, models: list[dict], preds: dict[int, np.nd
     candidates: fresh 비교 기준 후보(없으면 models). preds에는 models와 candidates 모두의 예측이 있어야 한다.
     같은 칸의 행을 행마다 그때 가장 최근 후보(fresh)로 점수 매긴 AUC도 재서 delta_auc = auc - fresh_auc를 낸다.
     칸에 fresh 후보가 아직 없던 행이 섞이면 fresh가 있는 행만으로 양쪽 AUC를 다시 재서 delta_auc를 낸다(fresh_rows).
+    auc·self_drift는 그래도 칸 전체 행(rows) 기준이다. fresh가 있는 행의 클릭·미클릭이 min_clicks보다 적으면
+    delta_auc가 비고, 그 칸은 경과일별 요약에서 빠진다. 품질 하한을 넘는 버전은 자기 자신이 후보라 이런 칸이 없다.
     """
     when = pd.to_datetime(df["event_timestamp"], utc=True)
     y = df["label"].to_numpy(int)

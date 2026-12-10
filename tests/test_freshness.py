@@ -174,6 +174,40 @@ class FreshCandidates(unittest.TestCase):
         self.assertTrue(np.isnan(first.delta_auc))
         self.assertEqual(table.loc[(1, 1)].fresh_rows, table.loc[(1, 1)].rows)
 
+    def test_partly_covered_cell_uses_full_rows_for_auc_and_covered_rows_for_delta(self):
+        # v2를 12h에 만든 것으로 바꾸면 v1(약함) 0일 칸(0~24h) 96행 중 12~24h 48행만 fresh(v2)가 있다.
+        candidates = [self.models[2] | {"created": T0 + pd.Timedelta(hours=12)}]
+        preds = self.preds
+        table = F.freshness_table(self.df, [self.models[1]], preds, min_clicks=1,
+                                  candidates=candidates).set_index(["version", "age_days"])
+        cell = table.loc[(1, 0)]
+        self.assertEqual((cell.rows, cell.fresh_rows), (96, 48))
+        self.assertAlmostEqual(cell.auc, F._metrics(self.y[:96], preds[1][:96], 1)["auc"])   # auc: 칸 전체 96행
+        covered = slice(48, 96)
+        self.assertAlmostEqual(cell.delta_auc, F._metrics(self.y[covered], preds[1][covered], 1)["auc"]
+                               - F._metrics(self.y[covered], preds[2][covered], 1)["auc"])   # delta: 48행끼리
+        self.assertEqual(cell.self_drift, 0)   # self_drift: 칸 전체 auc - 같은 버전 0일 칸 전체 auc
+
+    def test_partly_covered_cell_with_too_few_clicks_has_no_delta_and_leaves_summary(self):
+        # v2를 47h에 만든 것으로 바꾸면 v1 1일 칸(24~48h) 96행 중 4행만 fresh가 있다. v1은 요약에 넣으려고 0.7로 둔다.
+        candidates = [self.models[2] | {"created": T0 + pd.Timedelta(hours=47)}]
+        models = [self.models[1] | {"valid_auc": 0.7}]
+        table = F.freshness_table(self.df, models, self.preds, min_clicks=5, candidates=candidates)
+        cell = table.set_index(["version", "age_days"]).loc[(1, 1)]
+        self.assertEqual((cell.rows, cell.fresh_rows), (96, 4))
+        self.assertFalse(np.isnan(cell.auc))       # 96행은 클릭·미클릭이 5건 넘어 auc가 있다
+        self.assertTrue(np.isnan(cell.delta_auc))  # 4행은 5건이 안 돼 delta_auc가 비었다
+        summary = F.to_markdown(table, models, 0.55).split("## 경과일별 요약")[1]
+        self.assertNotIn("| 1일 |", summary)       # delta_auc가 빈 칸은 요약에서 빠진다
+
+    def test_passing_versions_have_fresh_on_every_row(self):
+        # 품질 하한을 넘는 버전은 자기 자신이 후보라 만들어진 뒤 모든 행에 fresh가 있다. 일부만 덮인 칸은 약한 버전뿐이다.
+        table = F.freshness_table(self.df, list(self.models.values()), self.preds, min_clicks=1,
+                                  candidates=self.candidates)
+        passing = table[table.version.isin([2, 4])]
+        self.assertTrue((passing.fresh_rows == passing.rows).all())
+        self.assertTrue((table[table.fresh_rows < table.rows].version.isin([1, 3])).all())
+
     def test_markdown_lists_candidates(self):
         table = F.freshness_table(self.df, [self.models[2]], self.preds, min_clicks=1, candidates=self.candidates)
         md = F.to_markdown(table, [self.models[2]], 0.55, self.candidates)
@@ -337,6 +371,22 @@ class ReachableCandidates(unittest.TestCase):
         pruned = F.freshness_table(df, out, {m["version"]: preds[m["version"]] for m in out + reachable},
                                    min_clicks=1, candidates=reachable)
         pd.testing.assert_frame_equal(everything, pruned)
+
+
+    def test_boundaries_and_ties_match_fresh_predictions(self):
+        # created == start는 구간 앞 후보, created == stop은 구간 뒤. created가 같으면 둘 다 버전이 큰 쪽을 고른다.
+        start, stop = T0, T0 + pd.Timedelta(hours=48)
+        models = [{"version": v, "created": T0 + pd.Timedelta(hours=h), "valid_auc": 0.7}
+                  for v, h in [(1, -24), (3, 0), (2, 0), (4, 24), (5, 24), (6, 48)]]
+        got = F.reachable_candidates(models, start, stop)
+        self.assertEqual([m["version"] for m in got], [3, 4, 5])
+        when = pd.Series([T0 + pd.Timedelta(hours=h) for h in np.arange(0, 48, 0.5)])
+        preds = {m["version"]: np.full(len(when), float(m["version"])) for m in models}
+        p_all, v_all = F.fresh_predictions(when, models, preds)
+        p_cut, v_cut = F.fresh_predictions(when, got, preds)
+        np.testing.assert_array_equal(v_all, v_cut)
+        np.testing.assert_array_equal(p_all, p_cut)
+        self.assertEqual((v_all[0], v_all[-1]), (3, 5))
 
 
 class Metrics(unittest.TestCase):
