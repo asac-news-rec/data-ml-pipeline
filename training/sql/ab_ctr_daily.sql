@@ -19,6 +19,8 @@
 --
 -- [A/B arm 자리] clean.served에 ab_arm 열이 생기면(로그 담당 쪽 작업. 추론 서버 응답의 ab_arm은 data-ml-pipeline #85에서 추가 중이고 아직 머지 전이다)
 --   아래 SELECT와 GROUP BY·ORDER BY에 `s.ab_arm`을 segment 뒤, model_version 앞에 넣는다. 그 전 행은 ab_arm이 NULL이다.
+--   지금 backend main app/recommendation.py는 served 기록에 model_version만 넣고 ab_arm은 넣지 않는다.
+--   그래서 실험이 꺼진 기간(ab_arm null)과 control arm 노출은 같은 model_version 행에 섞인다.
 
 WITH collector_readers AS (
   -- event_date 하한을 두지 않는다. 수집기 여부는 날짜가 아니라 독자 단위로 정한다.

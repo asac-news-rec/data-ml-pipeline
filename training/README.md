@@ -140,13 +140,13 @@ GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --dry-run  # �
 
 `clicks`는 노출 날짜부터 `--end-date` 다음 날(KST)까지 일어난 `article_open`만 센다. 로깅 서버는 받은 시각 앞 24시간 안의 `event_time`을 받으므로(frontend `logging_service/schema.py` `timestamp()`), 클릭을 보는 마지막 날(`--end-date`+1일, `@action_last_date`) 23:59 클릭은 그다음 날(`--end-date`+2일) 23:59까지 들어올 수 있다. 그래서 `--end-date`+2일이 끝나고(`--end-date`+3일 0시 KST) `clean_events`가 따라잡기(매시 실행, lookback 3시간) 전까지는 어느 날 행이든 `clicks`가 늘어날 수 있다(마지막 날 행이 가장 크게). 예: `--end-date 2026-12-07`은 12/8 클릭까지 세고, 12/10 0시 KST 뒤 `clean_events`가 따라잡으면 더 바뀌지 않는다. 그 뒤 같은 인자로 다시 돌리면 값이 같다. 단, `clean.excluded_readers`가 그대로일 때만 그렇다. 독자를 새로 등록하면 그 독자의 과거 노출이 `real`에서 빠진다. 부하 시험 등으로 등록된 독자를 `--reason "수집기 ..."`로 다시 등록하면 수집기 여부가 독자 단위라서 그 독자의 **과거 노출 전부**(수집기로 쓰기 전 부하 시험 노출 포함)가 `collector` 행으로 새로 들어간다. 그래서 부하 시험에 쓴 독자 ID는 되도록 수집기로 다시 쓰지 않는다. 12/8 기준 reason이 `수집기`로 시작하는 행은 없어 지금 리포트에는 영향이 없다.
 
-⚠️ 이 표는 **모델 버전별 관측 CTR**이다. A/B 효과가 아니다. 지금은 독자를 무작위로 나눈 기록(`ab_arm`)이 `clean.served`에 없다. 그래서 같은 날 두 `model_version`이 보여도 champion이 바뀐 시각 앞뒤의 노출이라 시간대와 독자가 다르다. `ab_arm`이 기록되기 전에는 두 행의 CTR 차이를 모델 효과로 해석하지 않는다.
+⚠️ 이 표는 **모델 버전별 관측 CTR**이다. A/B 효과가 아니다. 지금은 독자를 무작위로 나눈 기록(`ab_arm`)이 `clean.served`에 없다. 그래서 같은 날 두 `model_version`이 보여도 champion이 바뀐 시각 앞뒤의 노출이라 시간대와 독자가 다르다. `ab_arm`이 기록되기 전에는 두 행의 CTR 차이를 모델 효과로 해석하지 않는다. 예: 운영 12/8은 `model_version` NULL 행(08:11~23:59 KST, 203명)과 `pctr@7` 행(09:43~20:02 KST, 105명)이 시간대와 독자가 서로 다르다(2026-12-10 조회).
 
 읽는 바이트(운영 dry run): 7일 전체 쿼리는 12/8(`--end-date 2026-12-08`) **17,921,533 bytes(17.1 MiB)**, 12/9 **20,362,102 bytes(19.4 MiB)**다. 그중 `collector_readers`(`clean.actions` 전체 이력, 날짜 하한 없음)만 dry run하면 12/8 **3,388,758 bytes(3.2 MiB)**, 12/9 **3,877,333 bytes(3.7 MiB)**다(12/9 `clean.actions` 68,567행, 11/24~12/9). `collector_readers`는 actions가 쌓이는 만큼 늘어난다(12/8→12/9 약 0.5 MB). 1회 20 MB면 1 TiB의 약 0.002%라서, Looker Studio가 대시보드를 열 때마다 다시 실행해도 지금 규모에서는 비용 문제가 없다. `collector_readers`가 커지면 수집기 독자를 작은 표로 미리 만들어 두고 그 표를 읽게 바꾼다. Looker Studio 연결 전에 `--dry-run`으로 다시 확인한다.
 
 ### A/B arm
 
-추론 서버 응답 `ab_arm`은 #85에서 추가 중이다(2026-12-09 기준 머지 전). `clean.served`에는 아직 `ab_arm` 열이 없다. 로그 쪽에서 열이 생기면 `training/sql/ab_ctr_daily.sql`의 SELECT·GROUP BY·ORDER BY에 `s.ab_arm`을 `segment` 뒤, `model_version` 앞에 넣는다.
+추론 서버 응답 `ab_arm`은 #85에서 추가 중이다(2026-12-10 기준 머지 전). `clean.served`에는 아직 `ab_arm` 열이 없다. #85가 머지돼도 backend main `app/recommendation.py`(2cfa96a 기준)는 추론 서버 응답 중 `model_version`만 반환 기록(served)에 넣고 `ab_arm`은 넣지 않는다. 그래서 이 리포트는 `model_version`으로만 나눈다. 이 상태에서는 실험이 꺼진 기간(`ab_arm` null, 두 arm 모두 champion으로 점수)과 control arm 노출이 같은 `model_version`이라 서로 구분되지 않는다. backend·로그 담당 쪽에 `ab_arm` 기록을 요청하는 것을 검토 중이다. 로그 쪽에서 열이 생기면 `training/sql/ab_ctr_daily.sql`의 SELECT·GROUP BY·ORDER BY에 `s.ab_arm`을 `segment` 뒤, `model_version` 앞에 넣는다.
 
 ### Looker Studio 대시보드
 
