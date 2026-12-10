@@ -64,6 +64,11 @@ with DAG(
         namespace=NAMESPACE,
         service_account_name=SERVICE_ACCOUNT,
         image_pull_policy="IfNotPresent",
+        # worker 풀에서 띄운다. 고정 노드에는 Airflow scheduler·Valkey·MLflow가 있어 CPU를 나눠 쓰면 scheduler가 재시작한다(infra #115).
+        node_selector={"pool": "worker"},
+        tolerations=[k8s.V1Toleration(key="workload", operator="Equal", value="worker", effect="NoSchedule")],
+        # worker 풀은 일이 없으면 0대라 노드 생성·이미지 pull에 시간이 걸린다(train_pctr와 같은 값)
+        startup_timeout_seconds=600,
         container_resources=k8s.V1ResourceRequirements(
             requests={"cpu": "100m", "memory": "256Mi"},
             limits={"cpu": "500m", "memory": "512Mi"},
