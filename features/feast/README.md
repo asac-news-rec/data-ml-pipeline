@@ -158,6 +158,24 @@ apply가 실패했는데 DAG가 켜져 있으면 다음 materialize가 옛 정�
 
 ## 알아 둘 것
 
+- 공유 GCP registry는 `serve_features_while_materializing: true`로 읽는다. 정기 적재 중
+  `MATERIALIZING`인 view도 기존 온라인 저장소에서 조회해 추천 API의 503을 막는다.
+  적재 상태를 변경하거나 실패한 작업을 성공으로 바꾸지 않으며, 초기 적재가 끝나지 않은
+  온라인 값의 존재를 보장하지 않는다. 적재 도중에는 이전 값과 갱신된 값이 섞일 수 있다.
+  모델·피처의 원자적 버전 전환을 제공하는 설정은 아니다.
+- 2026-12-10 운영 장애는 `reader_profile`의 `MATERIALIZING` 조회 거부였다(#106).
+  설치 Feast 버전의 옵션 지원을 확인하고 적용 후 실제 `sort_by=recommended` 응답,
+  `collection_enabled=true`, served ACK 및 수집 이벤트 저장을 검증한다.
+  HTTP 200만 확인하거나 인기순으로 우회한 결과를 추천 복구로 판정하지 않는다.
+- 운영에서 이미지 교체 전 설정만 반영하려면 기존 Deployment를 백업하고,
+  같은 GCP YAML에 위 registry 옵션만 추가한 읽기 전용 ConfigMap을 추론 서버에 마운트한다.
+  `FEAST_FS_YAML`을 해당 절대 경로로 지정한 뒤 rollout을 확인한다. 롤백은 기존
+  `FEAST_FS_YAML` 값과 volume/volumeMount를 복원한다. 새 이미지에 설정이 포함되면
+  임시 ConfigMap 의존성을 제거한다. Feast 정의 변경이나 `feast apply`는 필요하지 않다.
+- 수집기의 일시적 503/5xx는 최대 6회 시도 후 방문별 보류·복구에 맡긴다.
+  모니터가 같은 오류만으로 Job 전체를 suspend하면 이 복구 흐름이 중단된다.
+  인증·독자 불일치, 상태 손상, 중복 실행, 데이터 정합성 오류는 별도로 중단·조사한다.
+
 - Feast 0.68 file 오프라인 저장소는 feature view를 붙일 때마다 '지금까지 나온 join key + 시각'으로 중복을 지운다.
   exposure 기준에서는 다른 독자가 같은 기사를 같은 ms에 본 노출 2건이 1건으로 합쳐졌다(40,763행 중 1쌍).
   impression 기준에서는 한 요청의 카드가 최대 20장이라 (reader_id, 시각)이 겹치고, (article_id, 시각)도 1,039행이 겹친다.

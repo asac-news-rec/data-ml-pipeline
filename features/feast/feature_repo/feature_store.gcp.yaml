@@ -3,7 +3,11 @@
 # dev에서는 dataset을 dev_yoonmo로 쓴다. dev_feast 이름 변경은 MVP 이후.
 project: news_rec
 provider: gcp
-registry: ${FEAST_REGISTRY_PATH}
+registry:
+  path: ${FEAST_REGISTRY_PATH}
+  # 공유 registry의 정기 증분 적재 중에도 기존 온라인 값을 조회한다.
+  # 피처 상태를 바꾸거나 실패한 적재를 성공 처리하는 설정은 아니다.
+  serve_features_while_materializing: true
 offline_store:
   type: bigquery
   project_id: ${GCP_PROJECT_ID}
