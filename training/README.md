@@ -54,6 +54,9 @@ MLflow 서버는 클러스터 안에서만 접근된다. 로컬에서는 `MLFLOW
 | 98 | 새 모델이 더 낫지 않다 | skipped |
 | 99 | 클릭이 부족하다 | skipped |
 
+재시작 task는 Airflow 스케줄러 안에서 돈다(LocalExecutor). 스케줄러 계정의 `inference` 네임스페이스 deployment `get`·`patch` 권한이 필요하다.
+추론 서버는 `MODEL_URI=models:/pctr@champion`으로 떠 있어야 한다.
+
 가상 독자 로그(`model_version='simulator'`)는 기본으로 뺀다. `train_include_simulator=true`일 때만 넣고, 넣은 행 수를 MLflow `simulated_rows`에 남긴다.
 
 시험 독자는 `train_include_simulator`와 상관없이 독자 단위로 뺀다(#67). 그 독자의 클릭·노출·미클릭 행이 모두 빠지고, Feast 피처에는 남는다.
@@ -98,16 +101,18 @@ GCP_PROJECT_ID=final-project-513508 python training/excluded_readers.py \
 `source='simulator'`가 실제 독자에게 잘못 붙으면 그 독자 행이 통째로 빠진다. `train_pctr` 로그의 `impression N행, 클릭 M`으로 본다.
 
 - 기준: 전날 실행보다 impression 행이 **30% 넘게 줄면** 원인을 확인한다. 이 숫자는 새 이미지의 첫 운영 실행 값을 보고 다시 정한다.
-- 확인 쿼리: 날짜별 `source='simulator'` 독자 수가 갑자기 늘었는지 본다.
+- 확인 쿼리: 학습 쿼리의 수집기 조건이 실제로 빼는 독자(served `model_version`이 `simulator`가 아니고 `source='simulator'` action이 있는 독자)를 날짜별로 센다. DML 가상 독자(`ingest/simulate_readers.py`)도 `source='simulator'`를 쓰므로 actions만 세면 섞인다. 12/4에는 결과가 0행이다(수집 보류 중).
 
 ```sql
-SELECT event_date, source, COUNT(DISTINCT reader_id) AS readers
-FROM `final-project-513508.clean.actions`
-WHERE event_date >= DATE_SUB(CURRENT_DATE('Asia/Seoul'), INTERVAL 14 DAY)
-GROUP BY 1, 2 ORDER BY 1, 2
+SELECT s.served_date, COUNT(DISTINCT s.reader_id) AS collector_readers, COUNT(*) AS served_rows
+FROM `final-project-513508.clean.served` s
+JOIN (SELECT DISTINCT reader_id FROM `final-project-513508.clean.actions`
+      WHERE source = 'simulator' AND reader_id IS NOT NULL) a USING (reader_id)
+WHERE s.served_date >= DATE_SUB(CURRENT_DATE('Asia/Seoul'), INTERVAL 14 DAY)
+  AND COALESCE(s.model_version, '') != 'simulator'
+GROUP BY 1 ORDER BY 1
 ```
 
-- 알림: 지금 DML DAG에는 Slack 알림이 없다. 그래서 위 숫자를 학습 로그에 따로 남기고 줄어든 비율로 알리는 일은 #73에서 한다.
+  수집을 시작하면 수집기 독자 수만 나와야 한다. 그보다 많으면 실제 독자에게 `source`가 잘못 붙은 것이다.
 
-재시작 task는 Airflow 스케줄러 안에서 돈다(LocalExecutor). 스케줄러 계정의 `inference` 네임스페이스 deployment `get`·`patch` 권한이 필요하다.
-추론 서버는 `MODEL_URI=models:/pctr@champion`으로 떠 있어야 한다.
+- 알림: 지금 DML DAG에는 Slack 알림이 없다. 그래서 위 숫자를 학습 로그에 따로 남기고 줄어든 비율로 알리는 일은 #73에서 한다.
