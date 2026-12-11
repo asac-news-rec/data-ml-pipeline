@@ -96,16 +96,52 @@ def entity_frame(rows, valid_from: datetime):
     return df
 
 
+def query_rows(project: str, dataset: str, w: dict, include_simulator: bool):
+    """QUERY를 window(w)의 범위로 돌려 impression 행(label·simulated 포함)을 DataFrame으로 돌려준다.
+
+    training/freshness.py도 같은 label·제외 기준으로 평가 데이터를 만들려고 이 함수를 쓴다.
+    """
+    from google.cloud import bigquery
+
+    query = QUERY.format(clean=f"{project}.{dataset}")
+    types = {"start": "TIMESTAMP", "stop": "TIMESTAMP", "action_end": "TIMESTAMP",
+             "first_date": "DATE", "last_date": "DATE", "action_last_date": "DATE"}
+    config = bigquery.QueryJobConfig(
+        query_parameters=[bigquery.ScalarQueryParameter(k, t, w[k]) for k, t in types.items()]
+        + [bigquery.ScalarQueryParameter("include_simulator", "BOOL", include_simulator)])
+    return bigquery.Client(project=project).query(query, job_config=config).to_dataframe()
+
+
+def feast_module():
+    """features/feast/build_training_set.py. 이 파일과 이름이 같아 다른 모듈이 이 파일을 import했을 때
+    sys.modules에서 섞이지 않도록 다른 이름으로 읽는다."""
+    import importlib.util
+
+    if "feast_build_training_set" not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            "feast_build_training_set", ROOT / "features/feast/build_training_set.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules["feast_build_training_set"] = module
+    return sys.modules["feast_build_training_set"]
+
+
+def attach_features(entity):
+    """Feast offline(FEAST_FS_YAML)에서 served 시점 피처를 붙이고 행 수를 확인한다. row_id 순서로 돌려준다."""
+    from feast import FeatureStore
+
+    feast_set = feast_module()
+    repo = ROOT / "features/feast/feature_repo"
+    store = FeatureStore(repo_path=str(repo), fs_yaml_file=repo / os.environ.get("FEAST_FS_YAML", "feature_store.gcp.yaml"))
+    df = feast_set.historical(store, entity).sort_values("row_id").reset_index(drop=True)
+    feast_set.check_rows(entity, df)
+    return df
+
+
 def main() -> None:
     missing = [n for n in ("GCP_PROJECT_ID", "TRAIN_END") if not os.environ.get(n)]
     if missing:
         sys.exit(f"환경변수가 없다: {', '.join(missing)}")
-    from feast import FeatureStore
-    from google.cloud import bigquery
-
-    sys.path.insert(0, str(ROOT / "features/feast"))
-    import build_training_set as feast_set
-
     project = os.environ["GCP_PROJECT_ID"]
     sys.path.insert(0, str(ROOT / "transform"))
     from build_feast_sources import valid_from as parse_valid_from   # Feast 원천 표와 같은 해석
@@ -120,13 +156,7 @@ def main() -> None:
               "학습하지 않는다.")
         sys.exit(NOT_ENOUGH_CLICKS)
     include = os.environ.get("TRAIN_INCLUDE_SIMULATOR", "false").strip().lower() == "true"
-    query = QUERY.format(clean=f"{project}.{os.environ.get('CLEAN_BQ_DATASET', 'clean')}")
-    types = {"start": "TIMESTAMP", "stop": "TIMESTAMP", "action_end": "TIMESTAMP",
-             "first_date": "DATE", "last_date": "DATE", "action_last_date": "DATE"}
-    config = bigquery.QueryJobConfig(
-        query_parameters=[bigquery.ScalarQueryParameter(k, t, w[k]) for k, t in types.items()]
-        + [bigquery.ScalarQueryParameter("include_simulator", "BOOL", include)])
-    rows = bigquery.Client(project=project).query(query, job_config=config).to_dataframe()
+    rows = query_rows(project, os.environ.get("CLEAN_BQ_DATASET", "clean"), w, include)
     entity = entity_frame(rows, w["valid_from"])
     print(f"가상 독자 포함={include}, 가상 독자 {int(entity['simulated'].sum()):,}행")
     print(f"impression {len(entity):,}행, 클릭 {int(entity['label'].sum()):,}, "
@@ -135,10 +165,7 @@ def main() -> None:
         print("impression이나 클릭이 부족하다. 학습하지 않는다.")
         sys.exit(NOT_ENOUGH_CLICKS)
 
-    repo = ROOT / "features/feast/feature_repo"
-    store = FeatureStore(repo_path=str(repo), fs_yaml_file=repo / os.environ.get("FEAST_FS_YAML", "feature_store.gcp.yaml"))
-    df = feast_set.historical(store, entity).sort_values("row_id").reset_index(drop=True)
-    feast_set.check_rows(entity, df)
+    df = attach_features(entity)
     out = Path(os.environ.get("TRAINING_SET", ROOT / "features/feast/data/training_set.parquet"))
     out.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(out, index=False)

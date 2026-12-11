@@ -1,0 +1,16 @@
+# A/B 테스트 설정. 추론 서버가 시작할 때 읽는다(serving/ab.py).
+# 독자는 sha256(salt:reader_id) % 100 버킷으로 arm에 고정된다. percent는 위 arm부터 버킷을 차지한다.
+# percent 합은 100이어야 한다. 비율을 바꾸면 이미지를 다시 배포해야 한다.
+# alias는 MODEL_URI(models:/pctr@champion)와 같은 등록 이름의 MLflow alias다.
+#   champion: 매일 학습의 비교에서 이긴 모델
+#   challenger: 같은 비교에서 진 모델(training/train_lgbm.py가 붙인다). 없으면 첫 arm 모델로 점수를 낸다.
+# salt를 바꾸면 독자가 arm에 다시 섞인다. 새 실험을 시작할 때만 experiment와 같이 바꾼다.
+experiment: pctr-ab-001
+salt: pctr-ab-001
+arms:
+  - name: control
+    alias: champion
+    percent: 50
+  - name: treatment
+    alias: challenger
+    percent: 50

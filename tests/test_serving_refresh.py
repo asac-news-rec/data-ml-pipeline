@@ -291,7 +291,8 @@ class Lifespan(unittest.TestCase):
         from functools import partial
         from fastapi import HTTPException
         source = Source(OSError("gcs down"), articles("a"))
-        model = MagicMock(version="v")
+        model = MagicMock(version="v")                       # #85 뒤에는 load_router가 돌려주는 Router 자리
+        model.versions.return_value = {"control": "v"}
 
         async def start():
             with ExitStack() as stack:
@@ -308,7 +309,7 @@ class Lifespan(unittest.TestCase):
                         A.readyz()
                     self.assertEqual((caught.exception.status_code, caught.exception.detail), (503, "not ready"))
                     await until(lambda: A.app.state.pool.loaded_at is not None)
-                    self.assertEqual(A.readyz(), {"status": "ready", "model_version": "v"})
+                    self.assertEqual(A.readyz(), {"status": "ready", "model_versions": {"control": "v"}})
                     info = A.model_version()
                     self.assertEqual(info["refresh"]["candidates"]["consecutive_failures"], 0)
                     self.assertIsNotNone(info["refresh"]["registry"]["last_success_at"])
