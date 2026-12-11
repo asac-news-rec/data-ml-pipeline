@@ -11,8 +11,12 @@ train_pctr_xgb는 train_pctr가 끝나거나 skip돼도 돈다(trigger_rule=none
 종료 코드 96(학습 이미지에 train_xgb.py 없음)·98(champion 유지)·99(클릭 부족)는 skipped가 된다.
 96은 DAG를 학습 이미지보다 먼저 배포한 날(train_work_image에 training/train_xgb.py가 아직 없다)을 위한 임시 가드다.
 train_pctr_xgb에만 있고, training set을 만들기 전에 확인하고 건너뛴다. 새 이미지로 바뀐 것을 확인하면 지운다. 그날 train_result는 skipped, DAG run은 success다.
+종료 코드 97(데이터 품질 실패: 수집 중단이나 품질 기준 위반, training/data_quality.py)은 재시도 없이 failed가 된다.
+같은 데이터로 다시 돌려도 같은 결과라 BigQuery·Feast 조회를 반복하지 않는다. 그 밖의 실패(1 등)는 retries만큼 다시 돈다.
 restart_inference_server는 학습 결과와 상관없이(trigger_rule=all_done) 매번 돈다.
 학습이 실패하면 train_result가 upstream_failed가 되어 DAG run은 실패로 남는다.
+task가 최종 실패하면 slack_alert.notify_failure가 Variable slack_webhook_url로 Slack에 알린다(없으면 건너뜀).
+Slack에는 고정 요약과 로그 주소만 간다. 실패 이유는 Airflow 로그(Pod 로그의 "데이터 품질 실패:" 줄)에서 본다.
 A/B arm마다 읽는 모델(SERVING_ARMS, serving/ab.yaml과 같다)의 MLflow 버전과 추론 서버 Deployment의
 annotation(news-rec/champion-version, 값은 "pctr 버전" 또는 "pctr 버전,pctr_xgb 버전")이 다를 때만 재시작한다.
 그래서 alias를 옮긴 직후 Pod가 죽거나 재시작이 실패해도, 다음 실행(재시도·다음 날)이 다시 맞춘다.
@@ -24,7 +28,8 @@ Airflow Variables:
   train_include_simulator(기본 false. 가상 독자 로그로도 학습할 때만 true),
   data_valid_from(선택. 이 시각 이후 로그만 학습·피처에 쓴다. build_feast_sources와 같은 값.
     바꿀 때는 02:00 KST build_feast_sources 실행 전에 바꿔야 원천 표가 먼저 새 값으로 다시 만들어진다), train_days(기본 14), clean_bq_dataset(기본 clean), valkey_host, inference_namespace(기본 inference),
-  inference_deployment(기본 inference-server)
+  inference_deployment(기본 inference-server),
+  slack_webhook_url(선택. 실패 알림을 보낼 Slack Incoming Webhook 주소. dags/slack_alert.py)
   inference_namespace·inference_deployment를 바꾸면 RBAC(airflow-restart-inference)의 대상도 같이 바꿔야 한다.
 """
 import json
@@ -35,7 +40,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from airflow.exceptions import AirflowException, AirflowSkipException
+from airflow.exceptions import AirflowException, AirflowFailException, AirflowSkipException
 from airflow.models import Variable
 from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
 from airflow.providers.standard.operators.empty import EmptyOperator
@@ -43,6 +48,8 @@ from airflow.providers.standard.operators.python import PythonOperator
 from airflow.sdk import DAG
 from airflow.timetables.interval import CronDataIntervalTimetable
 from kubernetes.client import models as k8s
+
+import slack_alert   # 같은 dags/ 폴더. Airflow 3가 DAG 번들 폴더(dags_folder)를 sys.path에 넣는다
 
 NAMESPACE = os.environ.get("FEAST_WORK_NAMESPACE", "airflow")
 SERVICE_ACCOUNT = os.environ.get("FEAST_WORK_SERVICE_ACCOUNT", "airflow-task")
@@ -54,8 +61,45 @@ VERSION_ANNOTATION = "news-rec/champion-version"
 # 추론 서버가 A/B arm마다 읽는 (등록 모델, alias). serving/ab.yaml arms 순서·값과 같아야 한다(tests/test_train_pctr_dag.py가 확인).
 SERVING_ARMS = (("pctr", "champion"), ("pctr_xgb", "champion"))
 # 학습 Pod 종료 코드. 98·99는 training/train_lgbm.py·train_xgb.py와 같다. 96은 아래 train_pod 명령이 낸다.
-# 97은 쓰지 않는다. #91(training/data_quality.py)이 97을 데이터 품질 실패(재시도 없이 failed)로 쓴다.
+# 97(데이터 품질 실패)은 skip이 아니라 TrainPodOperator가 재시도 없이 failed로 끝낸다(NO_RETRY_EXIT_CODES).
 SCRIPT_MISSING, NOT_PROMOTED, NOT_ENOUGH_CLICKS = 96, 98, 99
+
+# training/data_quality.py EXIT_CODE. 다시 돌려도 같은 데이터라 재시도하지 않는다.
+NO_RETRY_EXIT_CODES = {97}
+
+
+def exit_code(remote_pod, container: str) -> int | None:
+    """Pod의 학습 컨테이너 종료 코드. 끝나지 않았거나 Pod가 없으면 None."""
+    statuses = (remote_pod.status.container_statuses if remote_pod and remote_pod.status else None) or []
+    status = next((x for x in statuses if x.name == container), None)
+    terminated = status.state.terminated if status and status.state else None
+    return terminated.exit_code if terminated else None
+
+
+class TrainPodOperator(KubernetesPodOperator):
+    """KubernetesPodOperator와 같고, 종료 코드가 NO_RETRY_EXIT_CODES면 retries가 남아도 바로 failed로 끝낸다.
+
+    KPO는 Pod 실패를 모두 AirflowException으로 내서 retries만큼 다시 돈다. AirflowFailException으로 바꾸면
+    Airflow가 재시도를 건너뛰고 on_failure_callback(Slack 알림)을 바로 부른다.
+    """
+
+    def cleanup(self, pod, remote_pod, xcom_result=None, context=None):
+        try:
+            super().cleanup(pod, remote_pod, xcom_result=xcom_result, context=context)
+        except AirflowSkipException:   # AirflowException의 하위 클래스라 먼저 그대로 보낸다
+            raise
+        except AirflowException as exc:
+            code = exit_code(remote_pod, self.base_container_name)
+            if code is None:
+                # remote_pod가 없거나 학습 컨테이너에 terminated가 없다(노드 유실 등). 97인지 알 수 없으니
+                # 일반 실패로 retries를 따른다. 다음 시도가 97을 읽으면 그때 재시도 없이 멈춘다.
+                self.log.warning("학습 Pod 종료 코드를 읽지 못했다(remote_pod 또는 terminated 없음). "
+                                 "일반 실패로 보고 retries만큼 다시 돈다.")
+            if code in NO_RETRY_EXIT_CODES:
+                raise AirflowFailException(
+                    f"학습 Pod 종료 코드 {code}: 데이터 품질 실패. 재시도하지 않는다. "
+                    "이유는 로그의 '데이터 품질 실패:' 줄에 있다.") from exc
+            raise
 
 
 def check_config(**context) -> None:
@@ -154,7 +198,7 @@ def restart_inference_server(**context) -> None:
 
 
 def train_pod(task_id: str, script: str, model_out: str, skip_if_missing: bool = False,
-              **kwargs) -> KubernetesPodOperator:
+              **kwargs) -> "TrainPodOperator":
     """training set을 만들고 script로 학습하는 Pod. LightGBM·XGBoost가 같은 설정을 쓴다.
 
     skip_if_missing=True면 이미지에 script가 없을 때 96(skipped)으로 끝낸다. train_xgb.py만 쓴다.
@@ -167,7 +211,7 @@ def train_pod(task_id: str, script: str, model_out: str, skip_if_missing: bool =
         guard = (f"if [ ! -f /app/training/{script} ]; then "
                  f"echo 'train_work_image에 training/{script}가 없다. 학습 이미지를 바꾸기 전이라 건너뛴다' >&2; "
                  f"exit {SCRIPT_MISSING}; fi; ")
-    return KubernetesPodOperator(
+    return TrainPodOperator(
         task_id=task_id,
         name=task_id.replace("_", "-"),
         image="{{ var.value.train_work_image }}",
@@ -176,7 +220,8 @@ def train_pod(task_id: str, script: str, model_out: str, skip_if_missing: bool =
                    "python /app/training/build_training_set.py && "
                    f"python /app/training/{script} --training-set /tmp/training_set.parquet "
                    f"--model-out {model_out}"],
-        skip_on_exit_code=[SCRIPT_MISSING, NOT_PROMOTED, NOT_ENOUGH_CLICKS],
+        skip_on_exit_code=[SCRIPT_MISSING, NOT_PROMOTED, NOT_ENOUGH_CLICKS],   # 97은 TrainPodOperator가 재시도 없이 실패시킨다
+        log_pod_spec_on_failure=False,   # 실패 예외에 V1Pod 전체(env·설정)를 넣지 않는다. 이유는 Pod 로그에 있다
         # worker 풀에서만 띄운다(infra #96부터 Spot이 아닌 일반 VM). 고정 노드에는 Airflow·Valkey·MLflow가 있다.
         node_selector={"pool": "worker"},
         tolerations=[k8s.V1Toleration(key="workload", operator="Equal", value="worker", effect="NoSchedule")],
@@ -221,7 +266,8 @@ with DAG(
     schedule=CronDataIntervalTimetable("30 17 * * *", timezone="UTC"),
     catchup=False,
     max_active_runs=1,
-    default_args={"retries": 1, "retry_delay": timedelta(minutes=10)},
+    default_args={"retries": 1, "retry_delay": timedelta(minutes=10),
+                  "on_failure_callback": slack_alert.notify_failure},
     tags=["train", "pctr"],
 ) as dag:
     check = PythonOperator(task_id="check_config", python_callable=check_config)

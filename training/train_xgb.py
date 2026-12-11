@@ -9,7 +9,8 @@ LightGBM(training/train_lgbm.py, control)과 모델만 다르고 나머지는 �
 - calib으로 early stopping과 Platt 보정. 보정값은 모델 안에 넣어서 predict()가 보정된 pctr을 낸다
 - MLflow 등록 이름은 pctr_xgb(MODEL_NAME으로 바꾼다). champion 교체 규칙(should_promote)도 LightGBM과 같고,
   비교 대상은 pctr_xgb의 이전 champion이다
-종료 코드: 0 = 끝(champion을 바꿨거나 MLflow 없음), 98 = champion 유지, 99 = 클릭 부족.
+종료 코드: 0 = 끝(champion을 바꿨거나 MLflow 없음), 97 = 데이터 품질 실패, 98 = champion 유지, 99 = 클릭 부족.
+97 검사(training/data_quality.py)는 train_lgbm.py와 같은 순서·같은 함수다.
 """
 import argparse
 import json
@@ -27,8 +28,9 @@ ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))   # 학습 이미지는 저장소 전체를 /app에 둔다
 sys.path.insert(0, str(HERE))
 from serving.matrix import feature_names, to_matrix  # noqa: E402  (추론 서버와 같은 입력 행렬)
-from train_lgbm import (NOT_ENOUGH_CLICKS, NOT_PROMOTED, evaluate, sample_negatives,  # noqa: E402
-                        should_promote, split_calibration)
+import data_quality  # noqa: E402  (같은 training/ 폴더)
+from train_lgbm import (DATA_QUALITY_FAILED, NOT_ENOUGH_CLICKS, NOT_PROMOTED, evaluate,  # noqa: E402
+                        sample_negatives, should_promote, split_calibration)
 
 DEFAULT_MODEL_NAME = "pctr_xgb"   # serving/ab.yaml treatment arm의 model, dags/train_pctr.py SERVING_ARMS와 같아야 한다
 
@@ -144,10 +146,16 @@ def main() -> None:
     parser.add_argument("--champion-max-age-days", type=float, default=7.0)
     parser.add_argument("--min-auc", type=float, default=0.55)
     parser.add_argument("--max-auc-drop", type=float, default=0.02)
+    parser.add_argument("--skip-quality-check", action="store_true",
+                        help="데이터 품질 검사를 건너뛴다(로컬 가짜 로그 실험용. 운영 DAG는 쓰지 않는다)")
     args = parser.parse_args()
 
     # 데이터 준비는 train_lgbm.py main과 같은 순서·같은 함수다(같은 seed면 같은 행이 뽑힌다).
     df = pd.read_parquet(args.training_set)
+    missing = None if args.skip_quality_check else data_quality.missing_columns(df)
+    if missing:
+        print(f"데이터 품질 실패: {missing}")
+        sys.exit(DATA_QUALITY_FAILED)
     if not {"train", "valid"} <= set(df["split"]):
         raise SystemExit(f"split에 train/valid가 없다: {df['split'].value_counts().to_dict()}")
 
@@ -156,9 +164,18 @@ def main() -> None:
     counts = {k: (int(m.sum()), int(y[m].sum())) for k, m in
               [("fit", fit), ("calib", calib), ("valid", valid)]}
     print("행 수, 클릭 수: " + ", ".join(f"{k} {n:,}/{c:,}" for k, (n, c) in counts.items()))
+    stopped = None if args.skip_quality_check else data_quality.collection_stopped(df)
+    if stopped:
+        print(f"데이터 품질 실패: {stopped}")
+        sys.exit(DATA_QUALITY_FAILED)
     if any(c < args.min_clicks or c == n for n, c in counts.values()):
         print(f"클릭이 부족하다(각 {args.min_clicks}건 필요). 학습하지 않는다.")
         sys.exit(NOT_ENOUGH_CLICKS)
+    try:
+        quality = {} if args.skip_quality_check else data_quality.check(df)
+    except data_quality.DataQualityError as exc:
+        print(exc)
+        sys.exit(DATA_QUALITY_FAILED)
 
     chosen = sample_negatives(y, np.flatnonzero(fit), args.seed)
     print(f"negative sampling 뒤 fit {len(chosen):,}행 (클릭 {int(y[chosen].sum()):,})")
@@ -206,6 +223,7 @@ def main() -> None:
                "negative_ratio": 1, "fit_rows": len(chosen), "calib_rows": counts["calib"][0],
                "valid_rows": counts["valid"][0],
                "simulated_rows": simulated_rows}
+    params |= {f"dq_{k}": v for k, v in quality.items()}
     if not log_mlflow(final, params, metrics, x_valid, y_valid, args.champion_max_age_days,
                       args.min_auc, args.max_auc_drop, real_data=simulated_rows >= 0):
         sys.exit(NOT_PROMOTED)

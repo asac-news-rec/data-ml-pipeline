@@ -2,6 +2,8 @@
 import importlib.util
 import io
 import json
+import re
+import sys
 import unittest
 import urllib.error
 from pathlib import Path
@@ -9,12 +11,13 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 try:
-    from airflow.exceptions import AirflowException, AirflowSkipException
+    from airflow.exceptions import AirflowException, AirflowFailException, AirflowSkipException
 except ImportError as exc:
     raise unittest.SkipTest(f"airflow가 없다: {exc}")
 
-spec = importlib.util.spec_from_file_location(
-    "train_pctr", Path(__file__).resolve().parents[1] / "dags" / "train_pctr.py")
+DAGS = Path(__file__).resolve().parents[1] / "dags"
+sys.path.insert(0, str(DAGS))   # Airflow처럼 DAG 폴더를 sys.path에 둔다(slack_alert import)
+spec = importlib.util.spec_from_file_location("train_pctr", DAGS / "train_pctr.py")
 T = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(T)
 
@@ -164,6 +167,85 @@ class Dag(unittest.TestCase):
         import yaml
         config = yaml.safe_load((Path(__file__).resolve().parents[1] / "serving" / "ab.yaml").read_text("utf-8"))
         self.assertEqual(T.SERVING_ARMS, tuple((arm["model"], arm["alias"]) for arm in config["arms"]))
+
+    def test_every_task_alerts_slack_on_failure(self):
+        for task in T.dag.tasks:
+            callbacks = task.on_failure_callback
+            callbacks = callbacks if isinstance(callbacks, list) else [callbacks]
+            self.assertIn(T.slack_alert.notify_failure, callbacks, task.task_id)
+
+
+def finished_pod(code):
+    """학습 컨테이너가 code로 끝난 Pod(KPO의 base 컨테이너)."""
+    state = SimpleNamespace(terminated=SimpleNamespace(exit_code=code))
+    return SimpleNamespace(metadata=SimpleNamespace(name="train-pctr-abc", namespace="airflow"),
+                           status=SimpleNamespace(phase="Succeeded" if code == 0 else "Failed",
+                                                  container_statuses=[SimpleNamespace(name="base", state=state)]))
+
+
+class TrainPodExitCodes(unittest.TestCase):
+    """학습 Pod 종료 코드 → train_pctr task 결과. provider의 KPO.cleanup을 실제로 거친다(쿠버네티스 호출만 막음)."""
+
+    def finish(self, code):
+        train = T.dag.get_task("train_pctr")
+        pod = finished_pod(code)
+        with patch.object(T.KubernetesPodOperator, "process_pod_deletion"), \
+             patch.object(T.KubernetesPodOperator, "patch_already_checked"), \
+             patch.object(T.KubernetesPodOperator, "is_istio_enabled", return_value=False):
+            train.cleanup(pod=pod, remote_pod=pod, context={"ti": MagicMock()})
+
+    def test_success_passes(self):
+        self.finish(0)
+
+    def test_not_promoted_and_low_clicks_skip(self):
+        for code in (98, 99):
+            with self.assertRaises(AirflowSkipException):
+                self.finish(code)
+
+    def test_data_quality_failure_fails_without_retry(self):
+        """97(수집 중단·품질 기준 위반)은 AirflowFailException: retries가 남아도 재시도 없이 failed, Slack 알림."""
+        with self.assertRaises(AirflowFailException) as ctx:
+            self.finish(97)
+        self.assertNotIn("remote_pod", str(ctx.exception))
+
+    def test_other_failures_still_retry(self):
+        """1(BigQuery 오류 등)은 일반 AirflowException이라 retries만큼 다시 돈다."""
+        with self.assertRaises(AirflowException) as ctx:
+            self.finish(1)
+        self.assertNotIsInstance(ctx.exception, (AirflowFailException, AirflowSkipException))
+
+    def test_unknown_exit_code_retries_with_warning(self):
+        """terminated가 없어 종료 코드를 못 읽으면(노드 유실 등) 97인지 모르므로 일반 실패로 retries를 따른다."""
+        train = T.dag.get_task("train_pctr")
+        pod = finished_pod(1)
+        pod.status.container_statuses[0].state = SimpleNamespace(terminated=None)
+        with patch.object(T.KubernetesPodOperator, "process_pod_deletion"), \
+             patch.object(T.KubernetesPodOperator, "patch_already_checked"), \
+             patch.object(T.KubernetesPodOperator, "is_istio_enabled", return_value=False), \
+             patch.object(type(train), "log", new_callable=MagicMock) as log, \
+             self.assertRaises(AirflowException) as ctx:
+            train.cleanup(pod=pod, remote_pod=pod, context={"ti": MagicMock()})
+        self.assertNotIsInstance(ctx.exception, (AirflowFailException, AirflowSkipException))
+        self.assertIn("종료 코드를 읽지 못했다", log.warning.call_args[0][0])
+        self.assertIsNone(T.exit_code(None, "base"))
+
+    def test_failure_message_has_no_pod_spec(self):
+        """log_pod_spec_on_failure=False: 실패 예외에 V1Pod 전체(env 등)를 넣지 않는다."""
+        self.assertFalse(T.dag.get_task("train_pctr").log_pod_spec_on_failure)
+        with self.assertRaises(AirflowException) as ctx:
+            self.finish(1)
+        self.assertNotIn("remote_pod", str(ctx.exception))
+
+    def test_exit_codes_match_training_scripts(self):
+        # Airflow 환경에는 pandas가 없어 data_quality를 import하지 않고 소스에서 EXIT_CODE를 읽는다
+        source = (DAGS.parent / "training" / "data_quality.py").read_text(encoding="utf-8")
+        code = int(re.search(r"^EXIT_CODE = (\d+)", source, re.M).group(1))
+        self.assertEqual(T.NO_RETRY_EXIT_CODES, {code})
+        for task_id in ("train_pctr", "train_pctr_xgb"):
+            task = T.dag.get_task(task_id)
+            self.assertIsInstance(task, T.TrainPodOperator, task_id)
+            self.assertEqual(set(task.skip_on_exit_code), {96, 98, 99}, task_id)
+            self.assertFalse(set(task.skip_on_exit_code) & T.NO_RETRY_EXIT_CODES, task_id)
 
 
 def http_error(code, error_code=None):
