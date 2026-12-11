@@ -51,11 +51,11 @@
   `dags/embed_articles.py`(#36), `dags/build_feast_sources.py`(#38), `dags/generate_news.py`,
   `dags/simulate_readers.py`(#44), `dags/train_pctr.py`(#52), `dags/build_news_rakings_airflow.py`),
   DAG가 import하는 공용 모듈 `dags/slack_alert.py`(#90, DAG 아님. 실패 알림, Airflow Variable `slack_webhook_url`),
-  학습 `training/`(training set·LightGBM·MLflow),
+  학습 `training/`(training set·LightGBM·MLflow, 모델별 하루 CTR `training/ab_report.py`·`training/sql/`),
   추론 서버 `serving/`(`/v1/rank`·`/v1/recommend`), GCS → BigQuery raw 적재
   `ingest/load_raw.py`, raw → clean 정제 `transform/clean_events.py`, 기사 임베딩
   `ingest/embed_articles.py`, Feast 원천 표 `transform/build_feast_sources.py`, 테스트 `tests/test_load_raw.py`·
-  `tests/test_clean_events.py`·`tests/test_embed_articles.py`·`tests/test_build_feast_sources.py`, 행동 로그 내보내기 구간 테스트
+  `tests/test_clean_events.py`·`tests/test_embed_articles.py`·`tests/test_build_feast_sources.py`·`tests/test_ab_report.py`, 행동 로그 내보내기 구간 테스트
   `tests/test_export_bounds.py`, Feast 피처 스토어 `features/feast/`(로컬 parquet +
   SQLite, BigQuery 오프라인, GCS registry + Valkey 온라인)가 있습니다. 행동 로그
   내보내기·raw 적재·clean 정제 DAG의 운영 Airflow 3.2.2 실검증은 아직 완료하지 않았고, 뉴스 순위 집계

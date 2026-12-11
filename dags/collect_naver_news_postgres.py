@@ -89,27 +89,69 @@ with DAG(
         text_model: str, temperature: str, run_id: str, max_articles: str,
         time_budget_seconds: str, max_attempts: str, discard_previous_unfinished: str,
         min_delay: str, max_delay: str, completed_retention_days: str,
+        workers: str = "1", shutdown_grace_seconds: str = "180",
     ) -> None:
+        import json
         import subprocess
         import sys
 
-        subprocess.run(
-            [
-                sys.executable, "-m", "generate.collect_naver",
-                "--text-model", text_model,
-                "--temperature", str(temperature),
-                "--run-id", run_id,
-                "--max-articles", str(max_articles),
-                "--time-budget-seconds", str(time_budget_seconds),
-                "--max-attempts", str(max_attempts),
-                "--discard-previous-unfinished", str(discard_previous_unfinished),
-                "--min-delay", str(min_delay),
-                "--max-delay", str(max_delay),
-                "--completed-retention-days", str(completed_retention_days),
-            ],
-            check=True,
-            cwd="/app",
-        )
+        def positive_integer(name: str, value: str) -> int:
+            try:
+                number = int(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name}는 양의 정수여야 합니다.") from exc
+            if number < 1:
+                raise ValueError(f"{name}는 양의 정수여야 합니다.")
+            return number
+
+        worker_count = positive_integer("workers", workers)
+        if worker_count > 8:
+            raise ValueError("workers는 1~8 범위여야 합니다.")
+        budget = positive_integer("time_budget_seconds", time_budget_seconds)
+        grace = positive_integer("shutdown_grace_seconds", shutdown_grace_seconds)
+        if grace > 900:
+            raise ValueError("shutdown_grace_seconds는 1~900 범위여야 합니다.")
+        # Secret Manager·DB 시작 준비는 collector의 run() 시간 예산보다 먼저 수행됩니다.
+        startup_margin_seconds = 120
+        hard_timeout_seconds = budget + grace + startup_margin_seconds
+        # Pod 준비 최대 600초도 포함해 Airflow 실행 상한 3600초 안에 둡니다.
+        if hard_timeout_seconds > 3000:
+            raise ValueError("수집 예산 + 종료 유예 + 준비 여유 120초는 3000초 이하여야 합니다.")
+
+        print(json.dumps({
+            "event": "collector_wrapper_start", "severity": "INFO", "run_id": run_id,
+            "workers": worker_count, "hard_timeout_seconds": hard_timeout_seconds,
+        }, ensure_ascii=False), flush=True)
+        try:
+            subprocess.run(
+                [
+                    sys.executable, "-m", "generate.collect_naver",
+                    "--text-model", text_model,
+                    "--temperature", str(temperature),
+                    "--run-id", run_id,
+                    "--max-articles", str(max_articles),
+                    "--time-budget-seconds", str(budget),
+                    "--max-attempts", str(max_attempts),
+                    "--discard-previous-unfinished", str(discard_previous_unfinished),
+                    "--min-delay", str(min_delay),
+                    "--max-delay", str(max_delay),
+                    "--completed-retention-days", str(completed_retention_days),
+                    "--workers", str(worker_count),
+                    "--shutdown-grace-seconds", str(grace),
+                ],
+                check=True,
+                cwd="/app",
+                timeout=hard_timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            # run(timeout=...)은 자식을 kill하고 회수한 후 예외를 발생시킵니다.
+            # 명령/환경/응답을 출력하지 않고 Airflow에 실패를 전파합니다.
+            print(json.dumps({
+                "event": "collector_wrapper_timeout", "severity": "ERROR", "run_id": run_id,
+                "hard_timeout_seconds": hard_timeout_seconds, "error_type": "TimeoutExpired",
+            }, ensure_ascii=False), flush=True)
+            raise
+
 
     collect = collect_news(
         text_model="{{ var.value.generator_text_model }}",
@@ -122,5 +164,7 @@ with DAG(
         min_delay="{{ var.value.get('news_collector_min_delay_seconds', '2') }}",
         max_delay="{{ var.value.get('news_collector_max_delay_seconds', '5') }}",
         completed_retention_days="{{ var.value.get('news_collector_completed_retention_days', '7') }}",
+        workers="{{ var.value.get('news_collector_workers', '1') }}",
+        shutdown_grace_seconds="{{ var.value.get('news_collector_shutdown_grace_seconds', '180') }}",
     )
     planned >> wait >> collect
