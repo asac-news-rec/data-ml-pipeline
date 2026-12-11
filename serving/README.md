@@ -161,12 +161,54 @@ curl localhost:8080/v1/model
 uv run --frozen --extra serving python -c "import json; from serving.app import app; print(json.dumps(app.openapi(), ensure_ascii=False, indent=2))" > serving/openapi.json
 ```
 
+## A/B 테스트
+
+`serving/ab.yaml`이 arm(이름, MLflow alias, 비율)을 정한다. 지금은 `control`(champion) 50 / `treatment`(challenger) 50이다.
+
+- 독자는 `sha256(salt:reader_id) % 100` 버킷으로 arm에 고정된다. 같은 독자는 서버가 여러 대여도, 재시작해도 같은 arm이다.
+- arm 모델은 `MODEL_URI`(`models:/pctr@champion`)의 등록 이름에 arm의 alias를 붙여 읽는다(`models:/pctr@challenger`).
+- 첫 arm(control) 모델을 못 읽으면 서버는 뜨지 않는다. MLflow 장애도 시작을 멈춘다.
+- 다른 arm은 alias가 MLflow에 없거나 피처 열이 달라 못 읽으면 첫 arm 모델로 점수를 내고 **실험 전체를 끈다**(경고 로그). 첫 배포처럼 `challenger` alias가 아직 없을 때가 이 경우다.
+- arm마다 alias를 따로 조회하므로, 그 사이에 `train_lgbm`이 alias를 옮기면 `champion`과 `challenger`가 같은 버전을 가리킬 수 있다. 이때도 두 arm 점수가 같으므로 실험 전체를 끈다(`fallback_arms`, 경고 로그). `train_pctr`가 재시작하면 다시 읽는다.
+- 실험을 끈 동안 응답 `ab_arm`과 저장 목록의 arm은 모두 null이다. 두 arm이 같은 모델이라 arm별 집계에 넣으면 차이가 희석되기 때문이다. 대체한 arm만 null로 두면 남은 arm과 비교할 대상이 없어서 전체를 끈다.
+- 상태는 `/v1/model`의 `ab_enabled`, `disabled_reason`, `fallback_arms`로 본다. `challenger`가 생기면 `train_pctr`가 추론 서버를 재시작하고, 재시작 뒤 실험이 켜진다.
+- 응답 `ab_arm`은 독자의 arm, `model_version`은 실제로 점수를 낸 모델이다. 모델별 CTR은 반환 기록의 `model_version`으로 집계한다.
+- 다음 페이지(`cursor`)는 첫 조회 때의 arm·모델을 그대로 쓴다. A/B 배포 전에 저장한 목록(30분 보관)의 다음 페이지는 `ab_arm`이 null(실험 미참여)이다. arm별 집계에서 null은 뺀다.
+- 비율을 환경 변수로 두지 않는다. 부하 시험이든 운영이든 같은 비율로 나뉘게 하려는 것이다(12/5 멘토링). 비율을 바꾸면 이미지를 다시 배포한다.
+- `salt`를 바꾸면 독자가 다시 섞인다. 새 실험을 시작할 때만 `experiment`와 같이 바꾼다.
+- `MODEL_URI` 없이 GCS·로컬 파일 모델로 띄우면 모든 arm이 그 모델 하나를 쓴다.
+- challenger alias는 `training/train_lgbm.py`가 붙인다(매일 비교에서 진 쪽, 이번 valid AUC가 하한 이상일 때만. 규칙은 `training/README.md`). `train_pctr`는 champion·challenger 중 하나라도 바뀌면 추론 서버를 재시작한다.
+
+### 롤백
+
+- 특정 버전으로 되돌리기: Deployment env를 `MODEL_URI=models:/pctr/5`(버전 고정)로 바꾼다. Pod template이 바뀌므로 쿠버네티스가 롤링 재시작한다.
+- `MODEL_URI`가 `models:/pctr@champion`(첫 arm alias)이 아니면 서버는 그 모델 하나로 점수를 내고 실험을 끈다(시작 때 경고 로그).
+- 실험을 끈 동안 응답 `ab_arm`과 저장 목록의 arm은 모두 null(실험 미참여)이다. 그래서 롤백 구간 노출은 arm별 집계에서 빠진다.
+- 확인: `/v1/model`이 `"ab_enabled": false`, `"pinned_model_uri": "models:/pctr/5"`를 돌려준다. 반환 기록에는 그 구간의 `model_version`이 `models:/pctr/5`로 남는다(`ab_arm`을 저장하면 null).
+- 롤백 중에도 `train_pctr`는 alias가 바뀌면 추론 서버를 재시작한다. env는 바꾸지 않으므로 서버는 계속 고정 버전을 읽는다.
+- 롤백 해제: 사람이 Deployment env를 `MODEL_URI=models:/pctr@champion`으로 되돌린다(DAG는 env를 바꾸지 않는다). env가 바뀌면 쿠버네티스가 롤링 재시작한다. 그 전에 MLflow에서 `champion`·`challenger` alias가 내보낼 버전을 가리키는지 확인한다.
+- 해제 확인: `/v1/model`이 `"ab_enabled": true`이고 arm별 `model_versions`가 champion·challenger 버전인지 본다.
+- 모델만 바꾸고 A/B는 유지하려면 env 대신 MLflow에서 `champion` alias를 그 버전으로 옮긴다. 다음 `train_pctr` 실행이 재시작한다(바로 내보내려면 `kubectl rollout restart`).
+
+### 배포(롤링 재시작) 중 실험
+
+롤링 재시작 동안에는 옛 Pod와 새 Pod가 같이 응답한다(`replicas: 1`이어도 기본 `maxSurge`로 새 Pod가 먼저 뜬다). 독자의 arm은 해시라 바뀌지 않지만, 옛 Pod와 새 Pod는 같은 arm에 다른 모델 버전을 쓸 수 있다.
+
+- 매일 `train_pctr` 재시작(자동): 실험을 끄지 않는다. 반환 기록은 행마다 `(ab_arm, model_version)`이 남으므로, arm별 집계는 두 값으로 묶고 그 arm이 그날 쓰는 버전이 아닌 행을 뺀다. 섞이는 구간은 `restart_inference_server` 시작부터 `rollout_done`까지다.
+- 사람이 이미지나 env를 바꿔 배포할 때 실험을 잠시 끄는 절차:
+  1. `/v1/model`에서 지금 control arm 버전(N)을 확인한다.
+  2. 새 이미지와 함께 Deployment env를 `MODEL_URI=models:/pctr/N`(버전 고정)으로 바꿔 배포한다. 새 Pod는 실험을 끄고(`ab_arm` null) 옛 Pod는 끝날 때까지 기존 arm·버전으로 응답한다. 그래서 한 arm에 두 버전이 섞이지 않는다.
+  3. 롤아웃이 끝나면 `/v1/model`이 `"ab_enabled": false`인지 본다.
+  4. 새 이미지가 정상이면 env를 `MODEL_URI=models:/pctr@champion`으로 되돌린다. 이때 옛 Pod는 null이고 새 Pod는 같은 alias 해석으로 arm을 나누므로, 역시 한 arm에 두 버전이 섞이지 않는다. 롤아웃 도중에 alias가 옮겨지면 이 보장이 깨지므로 `train_pctr` 실행 시간을 피해서 한다.
+  5. `/v1/model`이 `"ab_enabled": true`이고 arm별 `model_versions`가 champion·challenger 버전인지 본다.
+- Deployment env는 infra 레포가 관리하므로 2·4번은 infra 담당과 같이 한다.
+
 ## 확인
 
 ```bash
 curl localhost:8080/healthz
 curl localhost:8080/readyz
-curl localhost:8080/v1/model
+curl localhost:8080/v1/model   # arm별 모델 버전과 비율
 curl -X POST localhost:8080/v1/recommend -H 'content-type: application/json' -d '{
   "reader_id": "<reader_id>", "category": "사회", "size": 20
 }'

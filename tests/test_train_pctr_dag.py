@@ -1,4 +1,4 @@
-"""train_pctr: champion 버전과 추론 서버 annotation을 비교해 필요할 때만 재시작한다."""
+"""train_pctr: champion·challenger 버전과 추론 서버 annotation을 비교해 필요할 때만 재시작한다."""
 import importlib.util
 import io
 import json
@@ -36,7 +36,7 @@ class Restart(unittest.TestCase):
         apps = self.apps = MagicMock()
         apps.read_namespaced_deployment.side_effect = reads
         variables = {"mlflow_tracking_uri": "http://mlflow"}
-        with patch.object(T, "champion_version", return_value=champion), \
+        with patch.object(T, "serving_versions", return_value=champion), \
              patch.object(T.Variable, "get", side_effect=lambda k, default_var=None: variables.get(k, default_var)), \
              patch("kubernetes.config.load_incluster_config"), \
              patch("kubernetes.client.AppsV1Api", return_value=apps), \
@@ -101,14 +101,14 @@ def http_error(code, error_code=None):
     return urllib.error.HTTPError("http://mlflow/x", code, "err", {}, io.BytesIO(body))
 
 
-class ChampionVersion(unittest.TestCase):
+class AliasVersion(unittest.TestCase):
     def call(self, outcome):
         with patch.object(T.urllib.request, "urlopen") as urlopen:
             if isinstance(outcome, Exception):
                 urlopen.side_effect = outcome
             else:
                 urlopen.return_value.__enter__.return_value = io.BytesIO(json.dumps(outcome).encode())
-            return T.champion_version("http://mlflow/")
+            return T.alias_version("http://mlflow/")
 
     def test_200_returns_version(self):
         self.assertEqual(self.call({"model_version": {"version": "7"}}), "7")
@@ -124,3 +124,30 @@ class ChampionVersion(unittest.TestCase):
         for err in (http_error(400, "BAD_REQUEST"), http_error(500, "INTERNAL_ERROR"), http_error(502)):
             with self.assertRaises(urllib.error.HTTPError):
                 self.call(err)
+
+
+class ServingVersions(unittest.TestCase):
+    def call(self, champion, challenger):
+        versions = {"champion": champion, "challenger": challenger}
+        with patch.object(T, "alias_version", side_effect=lambda uri, alias: versions[alias]):
+            return T.serving_versions("http://mlflow")
+
+    def test_without_challenger_matches_old_annotation(self):
+        """challenger가 없으면 예전 annotation 값("6")과 같아 A/B 배포만으로는 재시작하지 않는다."""
+        self.assertEqual(self.call("6", None), "6")
+
+    def test_with_challenger_joins_both(self):
+        self.assertEqual(self.call("6", "5"), "6,5")
+
+    def test_no_champion_is_none(self):
+        self.assertIsNone(self.call(None, "5"))
+
+
+class RestartOnChallenger(unittest.TestCase):
+    run_restart = Restart.run_restart
+
+    def test_new_challenger_restarts(self):
+        """champion은 그대로(6)이고 challenger만 생겨도(6,5) 재시작한다."""
+        apps = self.run_restart("6,5", [deployment(annotation="6"), deployment(annotation="6,5")])
+        body = apps.patch_namespaced_deployment.call_args.args[2]
+        self.assertEqual(body["spec"]["template"]["metadata"]["annotations"][T.VERSION_ANNOTATION], "6,5")

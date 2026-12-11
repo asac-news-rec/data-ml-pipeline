@@ -11,6 +11,7 @@ try:
     from serving import app as A
     from serving import examples
     from serving import recommend as R
+    from serving.ab import Arm, Config, Router
 except ImportError as exc:
     raise unittest.SkipTest(f"serving 묶음이 없다: {exc}")
 
@@ -33,6 +34,22 @@ def scores_by_id(online_ids):
     """기사 번호가 클수록 점수가 높다(0.01 간격)."""
     return np.array([int(a[5:], 16) / 100 for a in online_ids])
 
+
+def first_deploy_router(model):
+    """첫 배포: challenger alias가 MLflow에 없다. serving/ab.py load_router를 그대로 거친다."""
+    from serving import ab
+
+    class NoAlias(Exception):
+        error_code = "INVALID_PARAMETER_VALUE"
+
+    def make_model(uri=None):
+        if uri.endswith("@challenger"):
+            return MagicMock(load=MagicMock(side_effect=NoAlias("alias 없음")))
+        return model
+
+    with patch.dict("os.environ", {"MODEL_URI": "models:/pctr@champion"}), \
+            patch.object(ab.logger, "warning"):
+        return ab.load_router(ab.load_config(), make_model)
 
 class Pool(unittest.TestCase):
     def test_pick_latest_with_filters(self):
@@ -100,7 +117,10 @@ class Recommend(unittest.TestCase):
     def setUp(self):
         A.app.state.ready = True
         A.app.state.store = MagicMock()
-        A.app.state.model = MagicMock(version="pctr@3")
+        A.app.state.model = None   # 서버는 app.state.router만 쓴다. 남은 참조가 있으면 바로 실패하게 둔다
+        self.model = MagicMock(version="pctr@3")
+        A.app.state.router = Router(Config("e", "s", (Arm("control", "champion", 100),)),
+                                    {"control": self.model})
         A.app.state.pool = pool()
         A.app.state.lists = R.MemoryLists()
         A.app.state.articles = None   # 기사 피처 캐시 없이 Feast로 모두 읽는 경로. 캐시 경로는 tests/test_serving_feature_cache.py
@@ -113,7 +133,7 @@ class Recommend(unittest.TestCase):
                         patch.object(A, "to_matrix", side_effect=lambda ids: ids)]
         for p in self.patches:
             p.start()
-        A.app.state.model.predict.side_effect = scores_by_id
+        self.model.predict.side_effect = scores_by_id
 
     def tearDown(self):
         for p in self.patches:
@@ -126,7 +146,7 @@ class Recommend(unittest.TestCase):
         first = self.call(category="정치")
         self.assertEqual([i.position for i in first.items], list(range(1, 21)))
         self.assertEqual(first.items[0].article_id, ARTICLES[29]["article_id"])   # 점수 0.29가 1등
-        self.assertEqual(first.model_version, "pctr@3")
+        self.assertEqual((first.model_version, first.ab_arm), ("pctr@3", "control"))
         second = self.call(category="정치", cursor=first.next_cursor)
         self.assertEqual([i.position for i in second.items], list(range(21, 31)))
         self.assertIsNone(second.next_cursor)
@@ -134,6 +154,55 @@ class Recommend(unittest.TestCase):
         self.assertEqual(len(set(ids)), 30)
         self.assertEqual(len(self.fetched), 1)          # 다음 페이지는 점수를 다시 매기지 않는다
         self.assertEqual(self.fetched[0][2].tzinfo, timezone.utc)
+
+    def test_arm_model_scores_and_next_page_keeps_first_arm(self):
+        """독자의 arm 모델로 점수를 내고, 다음 페이지는 그사이 비율이 바뀌어도 첫 조회의 arm·모델을 쓴다."""
+        other = MagicMock(version="pctr@2")
+        other.predict.side_effect = self.model.predict.side_effect
+        treatment = Router(Config("e", "s", (Arm("treatment", "challenger", 100),)), {"treatment": other})
+        A.app.state.router = treatment
+        first = self.call(category="정치")
+        self.assertEqual((first.ab_arm, first.model_version), ("treatment", "pctr@2"))
+        A.app.state.router = Router(Config("e", "s", (Arm("control", "champion", 100),)),
+                                    {"control": self.model})
+        second = self.call(category="정치", cursor=first.next_cursor)
+        self.assertEqual((second.ab_arm, second.model_version), ("treatment", "pctr@2"))
+
+    def test_list_saved_before_ab_has_no_arm(self):
+        """A/B 배포 전에 저장한 목록(ab_arm 키 없음)의 다음 페이지는 ab_arm=null(실험 미참여)이다.
+        지금 arm(treatment)을 붙이면 옛 champion 응답이 treatment 노출로 집계된다."""
+        list_id = R.save_ranking(A.app.state.lists, "r1", "정치", None, "pctr@1",
+                                 [(a["article_id"], 0.5) for a in ARTICLES[:30]])
+        key = R.KEY_PREFIX + list_id
+        saved = json.loads(A.app.state.lists.get(key))
+        del saved["ab_arm"]   # 배포 전 서버는 이 키를 쓰지 않았다
+        A.app.state.lists.set(key, json.dumps(saved), R.LIST_TTL_S)
+        A.app.state.router = Router(Config("e", "s", (Arm("treatment", "challenger", 100),)),
+                                    {"treatment": self.model})
+        second = self.call(category="정치", cursor=R.encode_cursor(list_id, 20))
+        self.assertEqual((second.ab_arm, second.model_version), (None, "pctr@1"))
+        self.assertEqual([i.position for i in second.items], list(range(21, 31)))
+
+    def test_pinned_rollback_is_outside_experiment(self):
+        """MODEL_URI 버전 고정 롤백 중에는 첫 조회·다음 페이지 모두 ab_arm=null이고, /v1/model에 실험 꺼짐이 보인다."""
+        arms = (Arm("control", "champion", 50), Arm("treatment", "challenger", 50))
+        A.app.state.router = Router(Config("e", "s", arms), {"control": self.model, "treatment": self.model},
+                                    pinned="models:/pctr/5")
+        first = self.call(category="정치")
+        second = self.call(category="정치", cursor=first.next_cursor)
+        self.assertEqual((first.ab_arm, second.ab_arm), (None, None))
+        info = A.model_version()
+        self.assertEqual((info["ab_enabled"], info["pinned_model_uri"]), (False, "models:/pctr/5"))
+
+    def test_first_deploy_without_challenger_is_outside_experiment(self):
+        """첫 배포(challenger 미등록)면 treatment도 champion 모델이라 실험을 끈다. 첫 조회·다음 페이지 모두 ab_arm=null."""
+        A.app.state.router = first_deploy_router(self.model)
+        for reader in ("r1", "r2", "r3", "r4"):
+            first = A.recommend(A.RecommendRequest(reader_id=reader, category="정치"))
+            second = A.recommend(A.RecommendRequest(reader_id=reader, category="정치", cursor=first.next_cursor))
+            self.assertEqual((first.ab_arm, second.ab_arm, first.model_version), (None, None, "pctr@3"))
+        info = A.model_version()
+        self.assertEqual((info["ab_enabled"], info["fallback_arms"]), (False, ["treatment"]))
 
     def test_score_does_not_depend_on_candidate_order(self):
         """후보 순서가 바뀌어도 같은 기사는 같은 점수다. position 피처는 모두 SCORE_POSITION이다."""
@@ -143,7 +212,7 @@ class Recommend(unittest.TestCase):
             sent.append((list(candidates), positions))
             return list(zip(candidates, positions))
         # 진짜 모델처럼 position이 점수에 들어간다: 0.01 + 기사 번호/100 - position/100000
-        A.app.state.model.predict.side_effect = lambda rows: np.array(
+        self.model.predict.side_effect = lambda rows: np.array(
             [0.01 + int(a[5:], 16) / 100 - p / 100000 for a, p in rows])
         # CandidatePool.load()가 다시 정렬하므로 pick()이 기준 순서와 역순을 직접 돌려주게 한다
         base = [a["article_id"] for a in ARTICLES[:30]]
@@ -206,7 +275,7 @@ class Recommend(unittest.TestCase):
                 self.assertEqual(json.loads(response.body)["field"], "body.cursor")
 
     def test_failures_are_fixed_503(self):
-        A.app.state.model.predict.side_effect = lambda ids: np.full(len(ids), np.nan)
+        self.model.predict.side_effect = lambda ids: np.full(len(ids), np.nan)
         with self.assertLogs("uvicorn.error", "ERROR"), self.assertRaises(HTTPException) as caught:
             self.call()
         self.assertEqual((caught.exception.status_code, caught.exception.detail), (503, "inference failed"))
