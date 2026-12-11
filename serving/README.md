@@ -92,6 +92,19 @@ uv run --frozen --extra serving python -c "import json; from serving.app import 
 - 해제 확인: `/v1/model`이 `"ab_enabled": true`이고 arm별 `model_versions`가 champion·challenger 버전인지 본다.
 - 모델만 바꾸고 A/B는 유지하려면 env 대신 MLflow에서 `champion` alias를 그 버전으로 옮긴다. 다음 `train_pctr` 실행이 재시작한다(바로 내보내려면 `kubectl rollout restart`).
 
+### 배포(롤링 재시작) 중 실험
+
+replica가 둘 이상이면 롤링 재시작 동안 옛 Pod와 새 Pod가 같이 응답한다. 독자의 arm은 해시라 바뀌지 않지만, 옛 Pod와 새 Pod는 같은 arm에 다른 모델 버전을 쓸 수 있다.
+
+- 매일 `train_pctr` 재시작(자동): 실험을 끄지 않는다. 반환 기록은 행마다 `(ab_arm, model_version)`이 남으므로, arm별 집계는 두 값으로 묶고 그 arm이 그날 쓰는 버전이 아닌 행을 뺀다. 섞이는 구간은 `restart_inference_server` 시작부터 `rollout_done`까지다.
+- 사람이 이미지나 env를 바꿔 배포할 때 실험을 잠시 끄는 절차:
+  1. `/v1/model`에서 지금 control arm 버전(N)을 확인한다.
+  2. 새 이미지와 함께 Deployment env를 `MODEL_URI=models:/pctr/N`(버전 고정)으로 바꿔 배포한다. 새 Pod는 실험을 끄고(`ab_arm` null) 옛 Pod는 끝날 때까지 기존 arm·버전으로 응답한다. 그래서 한 arm에 두 버전이 섞이지 않는다.
+  3. 롤아웃이 끝나면 `/v1/model`이 `"ab_enabled": false`인지 본다.
+  4. 새 이미지가 정상이면 env를 `MODEL_URI=models:/pctr@champion`으로 되돌린다. 이때 옛 Pod는 null이고 새 Pod는 같은 alias 해석으로 arm을 나누므로, 역시 한 arm에 두 버전이 섞이지 않는다.
+  5. `/v1/model`이 `"ab_enabled": true`이고 arm별 `model_versions`가 champion·challenger 버전인지 본다.
+- Deployment env는 infra 레포가 관리하므로 2·4번은 infra 담당과 같이 한다.
+
 ## 확인
 
 ```bash
