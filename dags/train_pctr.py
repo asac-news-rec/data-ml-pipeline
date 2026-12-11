@@ -199,6 +199,10 @@ def train_pod(task_id: str, script: str, model_out: str, skip_if_missing: bool =
             "TRAIN_DAYS": "{{ var.value.get('train_days', '14') }}",
             "TRAINING_SET": "/tmp/training_set.parquet",
             "OMP_NUM_THREADS": "2",   # CPU limit 2와 맞춘다. 없으면 LightGBM·XGBoost가 노드 전체 코어 수만큼 스레드를 띄운다
+            # Optuna HPO(training/hpo.py). train_lgbm.py만 읽는다(train_xgb.py는 탐색하지 않는다). 0이면 끈다.
+            # 탐색은 sampling된 fit 행만 써서 메모리는 거의 늘지 않는다
+            "HPO_TRIALS": "{{ var.value.get('train_hpo_trials', '20') }}",
+            "HPO_TIMEOUT_S": "{{ var.value.get('train_hpo_timeout_s', '600') }}",
             "TRAIN_INCLUDE_SIMULATOR": "{{ var.value.get('train_include_simulator', 'false') }}",
             "DATA_VALID_FROM": "{{ var.value.get('data_valid_from', '') }}",
             "CLEAN_BQ_DATASET": "{{ var.value.get('clean_bq_dataset', 'clean') }}",
