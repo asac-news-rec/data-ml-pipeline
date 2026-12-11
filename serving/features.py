@@ -98,15 +98,15 @@ class ArticleCache:
         self.full_at: float | None = None   # 모든 기사를 마지막으로 다시 읽은 시각
         self.lock = threading.Lock()        # refresh()를 한 번에 하나만 돌린다
 
-    def refresh(self, store: FeatureStore, article_ids: list[str], pause_s: float = ARTICLE_PAUSE_S) -> int:
+    def refresh(self, store: FeatureStore, article_ids: list[str], pause_s: float = ARTICLE_PAUSE_S) -> int | None:
         """article_ids의 피처를 채운다. 읽은 기사 수를 돌려준다.
 
         평소에는 캐시에 없는 기사와 피처가 하나라도 비어 있던 기사만 읽는다(다음 materialize 때 생길 수 있다).
         full_refresh_s초가 지났으면 모두 다시 읽는다. article_ids에 없는 기사는 캐시에서 뺀다.
-        다른 스레드가 refresh() 중이면(시작할 때 시간 초과로 기다리지 않은 스레드 등) 읽지 않고 0을 돌려준다.
+        다른 스레드가 refresh() 중이면(시작할 때 시간 초과로 기다리지 않은 스레드 등) 읽지 않고 None을 돌려준다.
         """
         if not self.lock.acquire(blocking=False):
-            return 0
+            return None
         try:
             return self._refresh(store, article_ids, pause_s)
         finally:

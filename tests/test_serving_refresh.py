@@ -254,7 +254,7 @@ class Refresh(unittest.TestCase):
     def test_startup_continues_if_article_cache_fails_and_retries(self):
         """캐시를 못 채워도 서버는 뜬다(요청이 Feast로 읽는다). retry_s초 뒤 다시 채우고 실패 수를 센다."""
         cache = MagicMock(name="cache")
-        cache.refresh.side_effect = [ConnectionError("valkey down"), ConnectionError("valkey down"), None]
+        cache.refresh.side_effect = [ConnectionError("valkey down"), ConnectionError("valkey down"), 5000]
         app = state(Source(articles("a")), store=MagicMock(), articles=cache)
 
         async def run():
@@ -267,6 +267,20 @@ class Refresh(unittest.TestCase):
                     self.assertEqual((status.failures, cache.refresh.call_count), (0, 3))
             self.assertIn("시작할 때 기사 피처 캐시를 채우지 못했다", logs.output[0])
             self.assertIn("기사 피처 캐시 다시 읽기 실패(연속 2번", "".join(logs.output))
+        asyncio.run(run())
+
+    def test_skipped_article_refresh_is_not_counted_as_success(self):
+        """다른 스레드가 채우는 중이라 건너뛴 주기 작업은 성공으로 세지 않고(last_success 그대로), 실패로도 세지 않는다."""
+        cache = MagicMock(name="cache")
+        cache.refresh.return_value = None                                  # ArticleCache.refresh: 건너뜀
+        app = state(Source(articles("a")), store=MagicMock(), articles=cache)
+
+        async def run():
+            async with refresh.running(app, MagicMock(), LOG, candidates_s=60, registry_s=60, articles_s=0.02,
+                                       retry_s=0.02):
+                status = app.state.refresh["article_features"]
+                await until(lambda: cache.refresh.call_count >= 3)
+                self.assertEqual((status.failures, status.last_success), (1, None))   # 시작 때 1번 실패로만 센다
         asyncio.run(run())
 
     def test_startup_article_cache_fill_is_bounded(self):

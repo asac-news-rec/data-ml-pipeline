@@ -231,7 +231,7 @@ class Parity(unittest.TestCase):
         cache = F.ArticleCache()
         with patch.object(F, "fetch_articles", wraps=F.fetch_articles) as fetch:
             with cache.lock:                                                           # 다른 스레드가 채우는 중
-                self.assertEqual(cache.refresh(self.store, IDS, pause_s=0), 0)
+                self.assertIsNone(cache.refresh(self.store, IDS, pause_s=0))
             fetch.assert_not_called()
             self.assertEqual(cache.rows, {})
             self.assertEqual(cache.refresh(self.store, IDS, pause_s=0), N)             # 끝나면 다시 채운다

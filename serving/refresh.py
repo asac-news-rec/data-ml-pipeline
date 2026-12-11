@@ -31,6 +31,10 @@ WARMUP_READER = "warmup"
 WARMUP_ARTICLE = "news-" + "0" * 32
 
 
+class Skipped(Exception):
+    """job이 다른 스레드가 이미 돌고 있어 아무것도 하지 않았다. 성공도 실패도 아니라 상태를 바꾸지 않는다."""
+
+
 class Status:
     """주기 갱신 작업 하나의 상태. 실패 로그와 /v1/model에 넣어 오래된 후보 목록·registry를 쓰는지 알아챈다."""
 
@@ -74,6 +78,9 @@ async def every(interval_s: float, job: Callable[[], None], name: str, logger, r
             await asyncio.to_thread(job)
             status.succeeded()
             wait = interval_s
+        except Skipped:
+            logger.info("%s 다시 읽기를 건너뛴다: 이전 작업이 아직 돌고 있다", name)
+            wait = min(retry_s, interval_s)
         except Exception:
             status.failed()
             log_failure(logger, name, status)
@@ -107,7 +114,8 @@ async def running(app, load_store: Callable, logger, candidates_s: float = CANDI
 
     def refresh_articles() -> None:
         # 후보 목록의 기사 피처를 Valkey에서 읽어 캐시에 채운다. 후보 목록을 못 읽었으면 채울 것이 없다.
-        cache.refresh(app.state.store, [article["article_id"] for article in app.state.pool.articles])
+        if cache.refresh(app.state.store, [article["article_id"] for article in app.state.pool.articles]) is None:
+            raise Skipped
 
     first_wait_s = candidates_s
     try:
