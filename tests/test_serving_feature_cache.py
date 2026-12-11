@@ -227,6 +227,22 @@ class Parity(unittest.TestCase):
             clock.return_value = 3600.0
             self.assertEqual(cache.refresh(self.store, IDS, pause_s=0), N)             # 1시간 뒤: 모두 다시
 
+    def test_refresh_is_skipped_while_another_refresh_runs(self):
+        cache = F.ArticleCache()
+        with patch.object(F, "fetch_articles", wraps=F.fetch_articles) as fetch:
+            with cache.lock:                                                           # 다른 스레드가 채우는 중
+                self.assertEqual(cache.refresh(self.store, IDS, pause_s=0), 0)
+            fetch.assert_not_called()
+            self.assertEqual(cache.rows, {})
+            self.assertEqual(cache.refresh(self.store, IDS, pause_s=0), N)             # 끝나면 다시 채운다
+
+    def test_failed_refresh_releases_lock(self):
+        cache = F.ArticleCache()
+        with patch.object(F, "fetch_articles", side_effect=ConnectionError("valkey down")):
+            with self.assertRaises(ConnectionError):
+                cache.refresh(self.store, IDS, pause_s=0)
+        self.assertFalse(cache.lock.locked())
+
     def test_article_materialized_later_shows_up_after_refresh(self):
         """materialize로 새로 생긴 기사 피처는 다음 refresh 뒤에 보인다. 그 전에는 '피처 없음'으로 점수를 낸다."""
         cache = self.warm_cache(IDS + [LATE])
