@@ -1,6 +1,5 @@
 """추천 피드 /v1/recommend: 후보 고르기, 페이지 나누기, 커서 오류, 실패 응답."""
 import json
-import logging
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
@@ -22,11 +21,13 @@ from transform.export_candidates import candidates_path, to_payload
 ARTICLES = [{"article_id": f"news-{i:032x}", "category": "정치" if i < 30 else "경제",
              "subcategory": "북한" if i < 10 else None, "published_at": f"2026-11-26T{i // 60:02d}:{i % 60:02d}:00+00:00"}
             for i in range(45)]
-LOG = logging.getLogger("test")
 
 
 def pool(articles=ARTICLES) -> R.CandidatePool:
-    return R.CandidatePool("x", reader=lambda _: json.dumps({"generated_at": "t", "articles": articles}))
+    """읽어 둔 후보 목록. 서버에서는 시작 때와 백그라운드 작업(serving/refresh.py)이 load()를 부른다."""
+    p = R.CandidatePool("x", reader=lambda _: json.dumps({"generated_at": "t", "articles": articles}))
+    p.load()
+    return p
 
 
 def scores_by_id(online_ids):
@@ -53,14 +54,12 @@ def first_deploy_router(model):
 class Pool(unittest.TestCase):
     def test_pick_latest_with_filters(self):
         p = pool()
-        p.refresh(LOG)
         self.assertEqual(p.pick(None, None, 3), [ARTICLES[i]["article_id"] for i in (44, 43, 42)])
         self.assertEqual(len(p.pick("정치", None)), 30)
         self.assertEqual(p.pick("정치", "북한", 2), [ARTICLES[i]["article_id"] for i in (9, 8)])
         self.assertEqual(p.pick("없는분류", None), [])
 
-    def test_refresh_keeps_old_list_on_failure(self):
-        clock = [0.0]
+    def test_load_failure_keeps_old_list(self):
         calls = []
 
         def reader(_):
@@ -68,14 +67,20 @@ class Pool(unittest.TestCase):
             if len(calls) > 1:
                 raise OSError("gcs down")
             return json.dumps({"articles": ARTICLES})
-        p = R.CandidatePool("x", reader=reader, clock=lambda: clock[0])
-        p.refresh(LOG)
-        clock[0] = R.REFRESH_S + 1
-        with self.assertLogs("test", "ERROR"):
-            p.refresh(LOG)
+        p = R.CandidatePool("x", reader=reader)
+        p.load()
+        with self.assertRaises(OSError):
+            p.load()
         self.assertEqual(len(p.pick(None, None)), 45)
-        p.refresh(LOG)                       # 실패 뒤 REFRESH_S 동안은 다시 읽지 않는다
-        self.assertEqual(len(calls), 2)
+
+    def test_pick_never_reads_gcs(self):
+        """요청 경로(pick)는 메모리의 목록만 읽는다. 다시 읽기는 serving/refresh.py가 요청 밖에서 한다."""
+        reader = MagicMock(return_value=json.dumps({"articles": ARTICLES}))
+        p = R.CandidatePool("x", reader=reader)
+        p.load()
+        for _ in range(5):
+            p.pick("정치", None)
+        self.assertEqual(reader.call_count, 1)
 
     def test_default_path_next_to_registry(self):
         env = {"FEAST_REGISTRY_PATH": "gs://b/feast/registry.pb"}
@@ -84,10 +89,12 @@ class Pool(unittest.TestCase):
         with patch.dict("os.environ", {**env, "CANDIDATES_PATH": "/tmp/c.json"}, clear=True):
             self.assertEqual(R.default_path(), "/tmp/c.json")
 
-    def test_first_load_failure_raises(self):
+    def test_pick_before_first_load_raises(self):
         p = R.CandidatePool("x", reader=lambda _: (_ for _ in ()).throw(OSError("x")))
         with self.assertRaises(OSError):
-            p.refresh(LOG)
+            p.load()
+        with self.assertRaises(RuntimeError):
+            p.pick(None, None)
 
 
 class Cursor(unittest.TestCase):
@@ -263,6 +270,13 @@ class Recommend(unittest.TestCase):
         with self.assertRaises(HTTPException) as caught:
             self.call()
         self.assertEqual(caught.exception.detail, "not ready")
+
+    def test_candidates_not_loaded_is_503(self):
+        A.app.state.pool = R.CandidatePool("x", reader=MagicMock())
+        with self.assertLogs("uvicorn.error", "ERROR"), self.assertRaises(HTTPException) as caught:
+            self.call()
+        self.assertEqual((caught.exception.status_code, caught.exception.detail), (503, "inference failed"))
+        A.app.state.pool.reader.assert_not_called()   # 요청이 GCS를 다시 읽지 않는다
 
     def test_request_validation(self):
         for body in ({"size": 0}, {"size": 51}, {"category": ""}, {"cursor": ""}):
