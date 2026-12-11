@@ -45,17 +45,20 @@
 - **[현재]** README, 에이전트 하네스(`AGENTS.md`),
   협업 규칙(`CONTRIBUTING.md`), `.github/`의 이슈·PR 양식과 workflow 3개
   (`branch-name-policy.yml`, `claude.yml`, `feast-apply.yml`), `.gitignore`,
-  저장소 루트 `pyproject.toml`·`uv.lock`, Airflow DAG 11개
+  저장소 루트 `pyproject.toml`·`uv.lock`, Airflow DAG 12개
   (`dags/hello_airflow.py`(#12), `dags/export_behavior_logs.py`(#14),
   `dags/materialize_feast.py`(#16), `dags/load_raw.py`(#32), `dags/clean_events.py`(#34),
   `dags/embed_articles.py`(#36), `dags/build_feast_sources.py`(#38), `dags/generate_news.py`,
-  `dags/simulate_readers.py`(#44), `dags/train_pctr.py`(#52), `dags/build_news_rakings_airflow.py`),
+  `dags/simulate_readers.py`(#44), `dags/train_pctr.py`(#52), `dags/build_news_rakings_airflow.py`,
+  `dags/collect_interest_readers.py`(#67, 임시 관심사 수집)),
   학습 `training/`(training set·LightGBM·MLflow),
   추론 서버 `serving/`(`/v1/rank`·`/v1/recommend`), GCS → BigQuery raw 적재
   `ingest/load_raw.py`, raw → clean 정제 `transform/clean_events.py`, 기사 임베딩
   `ingest/embed_articles.py`, Feast 원천 표 `transform/build_feast_sources.py`, 테스트 `tests/test_load_raw.py`·
   `tests/test_clean_events.py`·`tests/test_embed_articles.py`·`tests/test_build_feast_sources.py`, 행동 로그 내보내기 구간 테스트
-  `tests/test_export_bounds.py`, Feast 피처 스토어 `features/feast/`(로컬 parquet +
+  `tests/test_export_bounds.py`, 수집 DAG 계약 테스트 `tests/test_interest_collector.py`,
+  수집 Pod 템플릿 `dags/pod_templates/interest-collector.yaml`, 운영 문서 `docs/interest-collector.md`,
+  Feast 피처 스토어 `features/feast/`(로컬 parquet +
   SQLite, BigQuery 오프라인, GCS registry + Valkey 온라인)가 있습니다. 행동 로그
   내보내기·raw 적재·clean 정제 DAG의 운영 Airflow 3.2.2 실검증은 아직 완료하지 않았고, 뉴스 순위 집계
   DAG `dags/build_news_rakings_airflow.py`와 Pod 템플릿이 있으며, 실제 집계 코드·이미지·DB 테스트는
@@ -70,7 +73,7 @@ dags/          # Airflow DAG (매시: 적재·정제·집계·피처, 매일: �
 features/      # 피처 계산 SQL과 서빙용 내보내기(Valkey)
 training/      # 학습 데이터 구성, 모델 학습·평가 (baseline, LightGBM) [현재]
 serving/       # 추론 서버 점수화 코드 [현재]
-docs/          # 피처 정의서, 지표 문서 (필요할 때 생성)
+docs/          # [현재] 관심사 독자 수집 운영 문서
 ```
 
 - **[현재]** Python 패키지 관리는 `uv`로 정했습니다. 의존성은 저장소 루트
