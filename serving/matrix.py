@@ -27,10 +27,15 @@ def is_missing(value) -> bool:
         return False
 
 
-def to_matrix(df: pd.DataFrame) -> np.ndarray:
-    """일반 9 + u_emb 768 + a_emb 768. cold 임베딩은 NaN으로 둔다."""
+def head_matrix(df: pd.DataFrame) -> np.ndarray:
+    """일반 9열(HEAD 순서). FILL_ZERO 열의 결측은 0, 나머지 결측은 NaN으로 둔다."""
     head = df[HEAD].astype("float64").copy()
     head[FILL_ZERO] = head[FILL_ZERO].fillna(0)
+    return head.to_numpy(np.float32)
+
+
+def to_matrix(df: pd.DataFrame) -> np.ndarray:
+    """일반 9 + u_emb 768 + a_emb 768. cold 임베딩은 NaN으로 둔다."""
 
     def stack(col: str) -> np.ndarray:
         nan = np.full(DIM, np.nan, dtype=np.float32)
@@ -39,4 +44,4 @@ def to_matrix(df: pd.DataFrame) -> np.ndarray:
             for value in df[col]
         ])
 
-    return np.hstack([head.to_numpy(np.float32), stack("u_emb"), stack("a_emb")])
+    return np.hstack([head_matrix(df), stack("u_emb"), stack("a_emb")])
