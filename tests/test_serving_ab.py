@@ -1,4 +1,4 @@
-"""A/B 테스트: ab.yaml 검사, reader_id 해시 버킷, arm별 모델 읽기(challenger가 없을 때, MODEL_URI 버전 고정)."""
+"""A/B 테스트: ab.yaml 검사, reader_id 해시 버킷, arm별 모델 읽기(treatment 모델이 없을 때, MODEL_URI 버전 고정)."""
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,8 +19,8 @@ def write(text: str) -> Path:
 ARMS = """experiment: e
 salt: s
 arms:
-  - {name: control, alias: champion, percent: 50}
-  - {name: treatment, alias: challenger, percent: 50}
+  - {name: control, model: pctr, alias: champion, percent: 50}
+  - {name: treatment, model: pctr_xgb, alias: champion, percent: 50}
 """
 
 
@@ -31,7 +31,7 @@ class MissingAlias(Exception):
 
 
 class FakeModel:
-    """uri별로 성공·실패를 정하는 Model 대역. missing에 든 alias는 MLflow에 없는 것으로 본다."""
+    """uri별로 성공·실패를 정하는 Model 대역. missing에 든 model@alias는 MLflow에 없는 것으로 본다."""
     loads: list = []
 
     def __init__(self, uri=None, missing=(), error=None):
@@ -39,7 +39,7 @@ class FakeModel:
 
     def load(self):
         FakeModel.loads.append(self.uri)
-        if self.uri and self.uri.split("@")[-1] in self.missing:
+        if self.uri and self.uri.removeprefix("models:/") in self.missing:
             raise self.error or MissingAlias()
         self.version = self.uri.removeprefix("models:/") if self.uri else "local@1"
 
@@ -52,18 +52,21 @@ def factory(missing=(), error=None):
 class Config(unittest.TestCase):
     def test_repo_ab_yaml_is_valid(self):
         config = ab.load_config()
-        self.assertEqual([arm.alias for arm in config.arms], ["champion", "challenger"])
+        self.assertEqual([arm.uri for arm in config.arms], ["models:/pctr@champion", "models:/pctr_xgb@champion"])
+        self.assertEqual(config.experiment, "pctr-ab-002")
         self.assertEqual(sum(arm.percent for arm in config.arms), 100)
 
     def test_bad_configs_fail(self):
+        treatment = "  - {name: treatment, model: pctr_xgb, alias: champion, percent: 50}\n"
         bad = [
             ARMS.replace("percent: 50}\n  -", "percent: 40}\n  -"),        # 합 90
             ARMS.replace("name: treatment", "name: control"),             # 이름 겹침
             ARMS.replace("percent: 50}\n  -", "percent: 50.0}\n  -"),      # 정수 아님
-            ARMS.replace("percent: 50}\n  -", "percent: -10}\n  -").replace("challenger, percent: 50",
-                                                                          "challenger, percent: 110"),
+            ARMS.replace("percent: 50}\n  -", "percent: -10}\n  -").replace(treatment, treatment.replace("50", "110")),
             ARMS.replace("salt: s\n", ""),
             "experiment: e\nsalt: s\narms: []\n",
+            ARMS.replace("model: pctr_xgb, ", ""),                         # model 없음
+            ARMS.replace("model: pctr_xgb, alias: champion", "model: pctr_xgb"),   # alias 없음
         ]
         for text in bad:
             with self.subTest(text=text), self.assertRaises(ValueError):
@@ -85,7 +88,7 @@ class Bucket(unittest.TestCase):
 
     def test_zero_percent_arm_gets_nobody(self):
         config = ab.load_config(write(ARMS.replace("percent: 50}\n  -", "percent: 100}\n  -")
-                                      .replace("challenger, percent: 50", "challenger, percent: 0")))
+                                      .replace("pctr_xgb, alias: champion, percent: 50", "pctr_xgb, alias: champion, percent: 0")))
         router = ab.Router(config, {"control": "A", "treatment": "B"})
         self.assertEqual({router.pick(f"r{i}")[0] for i in range(1000)}, {"control"})
 
@@ -98,9 +101,11 @@ class LoadRouter(unittest.TestCase):
         with patch.dict("os.environ", {"MODEL_URI": model_uri}):
             return ab.load_router(self.config, make_model)
 
-    def test_each_arm_reads_its_alias(self):
+    def test_each_arm_reads_its_model(self):
+        """control은 pctr(LightGBM), treatment는 pctr_xgb(XGBoost) 등록 모델을 읽는다."""
         router = self.load(factory())
-        self.assertEqual(router.versions(), {"control": "pctr@champion", "treatment": "pctr@challenger"})
+        self.assertEqual(FakeModel.loads, ["models:/pctr@champion", "models:/pctr_xgb@champion"])
+        self.assertEqual(router.versions(), {"control": "pctr@champion", "treatment": "pctr_xgb@champion"})
         self.assertIsNone(router.disabled_reason)
         self.assertEqual({router.pick(f"r{i}")[0] for i in range(200)}, {"control", "treatment"})
 
@@ -111,36 +116,52 @@ class LoadRouter(unittest.TestCase):
         self.assertEqual({router.pick(f"r{i}")[0] for i in range(200)}, {None})
         self.assertIs(router.pick("r1")[1], router.models["control"])
 
-    def test_missing_challenger_uses_control_model(self):
-        """첫 배포(challenger alias 미등록): treatment는 champion 모델을 쓰고 실험을 끈다."""
-        with self.assertLogs("uvicorn.error", "WARNING"):
-            router = self.load(factory(missing=("challenger",)))
-        self.assertIs(router.models["treatment"], router.models["control"])
-        self.assertEqual(router.versions()["treatment"], "pctr@champion")
-        self.assert_experiment_off(router)
+    def test_missing_treatment_model_uses_control_model(self):
+        """첫 배포(pctr_xgb 미등록·alias 없음): treatment는 control 모델을 쓰고 실험을 끈다."""
+        for code in ("RESOURCE_DOES_NOT_EXIST", "INVALID_PARAMETER_VALUE"):
+            with self.subTest(code=code), self.assertLogs("uvicorn.error", "WARNING"):
+                router = self.load(factory(missing=("pctr_xgb@champion",), error=MissingAlias(code)))
+                self.assertIs(router.models["treatment"], router.models["control"])
+                self.assertEqual(router.versions()["treatment"], "pctr@champion")
+                self.assert_experiment_off(router)
 
-    def test_missing_champion_fails(self):
+    def test_missing_control_fails(self):
         with self.assertRaises(MissingAlias):
-            self.load(factory(missing=("champion",)))
+            self.load(factory(missing=("pctr@champion",)))
 
-    def test_mlflow_outage_on_challenger_fails(self):
+    def test_mlflow_outage_on_treatment_fails(self):
         """MLflow 장애는 숨기지 않는다. 시작을 멈추고 쿠버네티스가 다시 띄운다."""
         with self.assertRaises(MissingAlias):
-            self.load(factory(missing=("challenger",), error=MissingAlias("INTERNAL_ERROR")))
+            self.load(factory(missing=("pctr_xgb@champion",), error=MissingAlias("INTERNAL_ERROR")))
 
-    def test_challenger_with_other_features_uses_control_model(self):
-        """피처를 바꿔 champion만 새 열 모델로 옮겼을 때 옛 열 challenger 때문에 서버가 안 뜨면 안 된다."""
+    def test_treatment_without_xgboost_package_uses_control_model(self):
+        """추론 이미지에 xgboost가 없으면 Model.load가 RuntimeError를 낸다. treatment 때문에 서버가 안 뜨면 안 된다."""
+        with self.assertLogs("uvicorn.error", "WARNING") as logs:
+            router = self.load(factory(missing=("pctr_xgb@champion",),
+                                       error=RuntimeError("이미지에 xgboost가 없어 models:/pctr_xgb@champion를 읽지 못한다")))
+        self.assertIn("xgboost가 없어", logs.output[0])
+        self.assert_experiment_off(router)
+
+    def test_other_import_error_on_treatment_fails(self):
+        """Model.load가 바꾸지 않은 ImportError는 숨기지 않는다(이미지 자체가 깨졌다)."""
+        with self.assertRaises(ModuleNotFoundError):
+            self.load(factory(missing=("pctr_xgb@champion",), error=ModuleNotFoundError("lightgbm")))
+
+    def test_treatment_with_other_features_uses_control_model(self):
+        """피처를 바꿔 pctr만 새 열 모델로 옮겼을 때 옛 열 pctr_xgb 때문에 서버가 안 뜨면 안 된다."""
         with self.assertLogs("uvicorn.error", "WARNING"):
-            router = self.load(factory(missing=("challenger",), error=RuntimeError("feature 순서가 다르다")))
+            router = self.load(factory(missing=("pctr_xgb@champion",), error=RuntimeError("feature 순서가 다르다")))
         self.assertIs(router.models["treatment"], router.models["control"])
         self.assert_experiment_off(router)
 
-    def test_champion_with_other_features_fails(self):
+    def test_control_with_other_features_fails(self):
         with self.assertRaises(RuntimeError):
-            self.load(factory(missing=("champion",), error=RuntimeError("feature 순서가 다르다")))
+            self.load(factory(missing=("pctr@champion",), error=RuntimeError("feature 순서가 다르다")))
 
-    def test_aliases_moved_to_same_version_turn_experiment_off(self):
-        """두 alias 조회 사이에 train_lgbm이 alias를 옮겨 champion·challenger가 같은 버전(pctr@6)이면 실험을 끈다."""
+    def test_arms_reading_same_version_turn_experiment_off(self):
+        """같은 등록 모델의 두 alias를 읽는 사이에 alias가 옮겨져 두 arm이 같은 버전(pctr@6)이면 실험을 끈다."""
+        self.config = ab.load_config(write(ARMS.replace("model: pctr_xgb, alias: champion", "model: pctr, alias: challenger")))
+
         def make(uri=None):
             model = FakeModel(uri)
             model.load = lambda: setattr(model, "version", "pctr@6")
@@ -153,13 +174,17 @@ class LoadRouter(unittest.TestCase):
         self.assert_experiment_off(router)
         self.assertIn("같은 버전", router.disabled_reason)
 
-    def test_same_alias_loads_once(self):
-        self.config = ab.load_config(write(ARMS.replace("alias: challenger", "alias: champion")))
-        make = factory()
-        router = self.load(make)
+    def test_same_uri_loads_once(self):
+        self.config = ab.load_config(write(ARMS.replace("model: pctr_xgb", "model: pctr")))
+        router = self.load(factory())
         self.assertEqual(FakeModel.loads, ["models:/pctr@champion"])
         self.assertIs(router.models["treatment"], router.models["control"])
-        self.assertIsNone(router.disabled_reason)   # 설정에서 같은 alias(A/A)를 고른 것은 끄지 않는다
+        self.assertIsNone(router.disabled_reason)   # 설정에서 같은 URI(A/A)를 고른 것은 끄지 않는다
+
+    def test_same_alias_of_different_models_loads_both(self):
+        """alias가 같아도(champion) 등록 모델이 다르면 따로 읽는다."""
+        router = self.load(factory())
+        self.assertIsNot(router.models["treatment"], router.models["control"])
 
     def test_without_model_uri_all_arms_share_one_model(self):
         router = self.load(factory(), model_uri="")
@@ -167,8 +192,8 @@ class LoadRouter(unittest.TestCase):
         self.assertIs(router.models["treatment"], router.models["control"])
 
     def test_pinned_model_uri_is_loaded_for_every_arm(self):
-        """롤백(MODEL_URI=models:/pctr/5)이나 다른 alias면 그 URI 하나만 읽고 A/B를 끈다(경고 로그)."""
-        for uri in ("models:/pctr/5", "models:/pctr@staging"):
+        """롤백(MODEL_URI=models:/pctr/5)이나 첫 arm과 다른 URI면 그 URI 하나만 읽고 A/B를 끈다(경고 로그)."""
+        for uri in ("models:/pctr/5", "models:/pctr@staging", "models:/pctr_xgb@champion"):
             with self.subTest(uri=uri), self.assertLogs("uvicorn.error", "WARNING"):
                 router = self.load(factory(), model_uri=uri)
                 self.assertEqual(FakeModel.loads, [uri])
@@ -180,10 +205,6 @@ class LoadRouter(unittest.TestCase):
                 self.assertIn(uri, router.disabled_reason)
                 self.assertEqual({router.pick(f"r{i}")[0] for i in range(200)}, {None})
                 self.assertIs(router.pick("r1")[1], router.models["control"])
-
-    def test_model_name_comes_from_model_uri(self):
-        self.assertEqual(ab.model_name("models:/pctr@champion"), "pctr")
-        self.assertEqual(ab.model_name("models:/base_pctr_001/5"), "base_pctr_001")
 
 
 if __name__ == "__main__":

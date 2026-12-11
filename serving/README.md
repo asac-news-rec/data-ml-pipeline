@@ -15,7 +15,7 @@ uv run --frozen --extra serving uvicorn serving.app:app --host 0.0.0.0 --port 80
 
 로컬에서도 `CANDIDATES_PATH`로 후보 목록 파일을 주지 않으면 `/readyz`가 503이다(후보 목록을 처음 읽을 때까지 준비 전).
 
-GCP(Valkey online store + MLflow 모델):
+GCP(Valkey online store + MLflow 모델, arm마다 `serving/ab.yaml`의 모델):
 
 ```bash
 FEAST_FS_YAML=feature_store.gcp.yaml \
@@ -86,7 +86,7 @@ GCS에서 다시 읽는 일은 `serving/refresh.py`의 백그라운드 작업 2�
 
 ```bash
 curl localhost:8080/v1/model
-# {"model_version": "...", "candidates_generated_at": "...",
+# {"ab_enabled": true, "model_versions": {"control": "...", "treatment": "..."}, ..., "candidates_generated_at": "...",
 #  "refresh": {"candidates": {"last_success_at": "...", "age_s": 12.3, "consecutive_failures": 0, "interval_s": 300},
 #              "registry": {"last_success_at": "...", "age_s": 3600.2, "consecutive_failures": 120, "interval_s": 600},
 #              "article_features": {"last_success_at": "...", "age_s": 41.0, "consecutive_failures": 0, "interval_s": 60}}}
@@ -163,21 +163,24 @@ uv run --frozen --extra serving python -c "import json; from serving.app import 
 
 ## A/B 테스트
 
-`serving/ab.yaml`이 arm(이름, MLflow alias, 비율)을 정한다. 지금은 `control`(champion) 50 / `treatment`(challenger) 50이다.
+`serving/ab.yaml`이 arm(이름, MLflow 등록 모델, alias, 비율)을 정한다. 지금은 `control`(`pctr@champion`, LightGBM) 50 / `treatment`(`pctr_xgb@champion`, XGBoost) 50이다. 실험 이름은 `pctr-ab-002`다.
 
+- 12/8 멘토링: 같은 LightGBM의 학습 날짜만 다른 champion·challenger(`pctr-ab-001`)는 A/B로 보기 어렵다. 그래서 같은 training set·피처로 학습한 다른 모델(XGBoost)과 비교한다. 매일 재학습·champion 교체는 모델마다 그대로 한다(`training/README.md`).
 - 독자는 `sha256(salt:reader_id) % 100` 버킷으로 arm에 고정된다. 같은 독자는 서버가 여러 대여도, 재시작해도 같은 arm이다.
-- arm 모델은 `MODEL_URI`(`models:/pctr@champion`)의 등록 이름에 arm의 alias를 붙여 읽는다(`models:/pctr@challenger`).
-- 첫 arm(control) 모델을 못 읽으면 서버는 뜨지 않는다. MLflow 장애도 시작을 멈춘다.
-- 다른 arm은 alias가 MLflow에 없거나 피처 열이 달라 못 읽으면 첫 arm 모델로 점수를 내고 **실험 전체를 끈다**(경고 로그). 첫 배포처럼 `challenger` alias가 아직 없을 때가 이 경우다.
-- arm마다 alias를 따로 조회하므로, 그 사이에 `train_lgbm`이 alias를 옮기면 `champion`과 `challenger`가 같은 버전을 가리킬 수 있다. 이때도 두 arm 점수가 같으므로 실험 전체를 끈다(`fallback_arms`, 경고 로그). `train_pctr`가 재시작하면 다시 읽는다.
+- arm 모델은 `models:/{model}@{alias}`로 읽는다(`models:/pctr@champion`, `models:/pctr_xgb@champion`). `serving/model.py`가 MLmodel의 flavor(lightgbm·xgboost)를 보고 읽는다. 두 모델 모두 `predict`가 보정된 확률을 낸다.
+- 첫 arm URI는 Deployment env `MODEL_URI`(`models:/pctr@champion`)와 같아야 한다. 다르면 롤백으로 본다(아래).
+- 첫 arm(control) 모델을 못 읽으면 서버는 뜨지 않는다. MLflow 장애도 시작을 멈춘다(쿠버네티스가 다시 띄운다).
+- 다른 arm은 등록 모델·alias가 MLflow에 없거나, 다시 띄워도 못 읽는 모델(피처 열이 다름, 이미지에 xgboost가 없음, xgboost가 모델 파일을 못 읽음)이면 첫 arm 모델로 점수를 내고 **실험 전체를 끈다**(경고 로그). 첫 배포처럼 `pctr_xgb@champion`이 아직 없을 때가 이 경우다. treatment 모델 하나 때문에 추론 서버가 뜨지 못하는 일은 없다.
+- 이 상태는 `train_pctr`가 감지하지 않는다. `restart_inference_server`는 MLflow 버전과 Deployment annotation만 비교하므로, 버전이 같으면 실험이 꺼져 있어도 재시작하지 않는다(재시작해도 같은 모델을 다시 못 읽는다). `/v1/model`의 `ab_enabled`·`fallback_arms`와 시작 경고 로그로 본다.
+- 다른 URI의 arm이 같은 버전을 읽으면(예: 같은 등록 모델의 두 alias를 arm별로 조회하는 사이에 `train_lgbm`이 alias를 옮김) 두 arm 점수가 같으므로 실험 전체를 끈다(`fallback_arms`, 경고 로그). 지금 설정(`pctr`·`pctr_xgb`)은 등록 모델이 달라 `model_version`이 겹치지 않는다.
 - 실험을 끈 동안 응답 `ab_arm`과 저장 목록의 arm은 모두 null이다. 두 arm이 같은 모델이라 arm별 집계에 넣으면 차이가 희석되기 때문이다. 대체한 arm만 null로 두면 남은 arm과 비교할 대상이 없어서 전체를 끈다.
-- 상태는 `/v1/model`의 `ab_enabled`, `disabled_reason`, `fallback_arms`로 본다. `challenger`가 생기면 `train_pctr`가 추론 서버를 재시작하고, 재시작 뒤 실험이 켜진다.
-- 응답 `ab_arm`은 독자의 arm, `model_version`은 실제로 점수를 낸 모델이다. 모델별 CTR은 반환 기록의 `model_version`으로 집계한다.
+- 상태는 `/v1/model`의 `ab_enabled`, `disabled_reason`, `fallback_arms`, `arm_models`(arm별 설정 URI), `model_versions`(실제로 읽은 버전)로 본다. `pctr_xgb@champion`이 생기면 `train_pctr`가 추론 서버를 재시작하고, 재시작 뒤 실험이 켜진다.
+- 응답 `ab_arm`은 독자의 arm, `model_version`은 실제로 점수를 낸 모델이다(`pctr@8`, `pctr_xgb@1`). 모델별 CTR은 반환 기록의 `model_version`으로 집계한다.
 - 다음 페이지(`cursor`)는 첫 조회 때의 arm·모델을 그대로 쓴다. A/B 배포 전에 저장한 목록(30분 보관)의 다음 페이지는 `ab_arm`이 null(실험 미참여)이다. arm별 집계에서 null은 뺀다.
 - 비율을 환경 변수로 두지 않는다. 부하 시험이든 운영이든 같은 비율로 나뉘게 하려는 것이다(12/5 멘토링). 비율을 바꾸면 이미지를 다시 배포한다.
-- `salt`를 바꾸면 독자가 다시 섞인다. 새 실험을 시작할 때만 `experiment`와 같이 바꾼다.
-- `MODEL_URI` 없이 GCS·로컬 파일 모델로 띄우면 모든 arm이 그 모델 하나를 쓴다.
-- challenger alias는 `training/train_lgbm.py`가 붙인다(매일 비교에서 진 쪽, 이번 valid AUC가 하한 이상일 때만. 규칙은 `training/README.md`). `train_pctr`는 champion·challenger 중 하나라도 바뀌면 추론 서버를 재시작한다.
+- `salt`를 바꾸면 독자가 다시 섞인다. 새 실험을 시작할 때만 `experiment`와 같이 바꾼다. arm의 모델을 바꾸면 새 실험이다.
+- `MODEL_URI` 없이 GCS·로컬 파일 모델로 띄우면 모든 arm이 그 모델 하나를 쓴다(GCS·로컬 파일은 LightGBM만 읽는다).
+- arm의 `model`·`alias`를 바꾸면 `dags/train_pctr.py`의 `SERVING_ARMS`도 같이 바꾼다. `train_pctr`는 두 arm 모델 중 하나라도 champion이 바뀌면 추론 서버를 재시작한다.
 
 ### 롤백
 
@@ -186,9 +189,10 @@ uv run --frozen --extra serving python -c "import json; from serving.app import 
 - 실험을 끈 동안 응답 `ab_arm`과 저장 목록의 arm은 모두 null(실험 미참여)이다. 그래서 롤백 구간 노출은 arm별 집계에서 빠진다.
 - 확인: `/v1/model`이 `"ab_enabled": false`, `"pinned_model_uri": "models:/pctr/5"`를 돌려준다. 반환 기록에는 그 구간의 `model_version`이 `models:/pctr/5`로 남는다(`ab_arm`을 저장하면 null).
 - 롤백 중에도 `train_pctr`는 alias가 바뀌면 추론 서버를 재시작한다. env는 바꾸지 않으므로 서버는 계속 고정 버전을 읽는다.
-- 롤백 해제: 사람이 Deployment env를 `MODEL_URI=models:/pctr@champion`으로 되돌린다(DAG는 env를 바꾸지 않는다). env가 바뀌면 쿠버네티스가 롤링 재시작한다. 그 전에 MLflow에서 `champion`·`challenger` alias가 내보낼 버전을 가리키는지 확인한다.
-- 해제 확인: `/v1/model`이 `"ab_enabled": true`이고 arm별 `model_versions`가 champion·challenger 버전인지 본다.
-- 모델만 바꾸고 A/B는 유지하려면 env 대신 MLflow에서 `champion` alias를 그 버전으로 옮긴다. 다음 `train_pctr` 실행이 재시작한다(바로 내보내려면 `kubectl rollout restart`).
+- 롤백 해제: 사람이 Deployment env를 `MODEL_URI=models:/pctr@champion`으로 되돌린다(DAG는 env를 바꾸지 않는다). env가 바뀌면 쿠버네티스가 롤링 재시작한다. 그 전에 MLflow에서 `pctr@champion`·`pctr_xgb@champion`이 내보낼 버전을 가리키는지 확인한다.
+- 해제 확인: `/v1/model`이 `"ab_enabled": true`이고 arm별 `model_versions`가 두 champion 버전인지 본다.
+- XGBoost arm만 문제면 MLflow에서 `pctr_xgb`의 `champion` alias를 이전 버전으로 옮긴다(또는 지운다. 지우면 실험이 꺼지고 모두 LightGBM으로 점수를 낸다. 다음 학습이 새 모델을 다시 champion으로 올릴 수 있으니 오래 끌 때는 `MODEL_URI` 고정을 쓴다). 다음 `train_pctr` 실행이 재시작한다.
+- 모델만 바꾸고 A/B는 유지하려면 env 대신 MLflow에서 그 등록 모델의 `champion` alias를 그 버전으로 옮긴다. 다음 `train_pctr` 실행이 재시작한다(바로 내보내려면 `kubectl rollout restart`).
 
 ### 배포(롤링 재시작) 중 실험
 
