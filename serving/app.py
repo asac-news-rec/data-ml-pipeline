@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # 후보 순서(최신순)가 점수에 섞이지 않고, 점수는 "1번 자리에 보였을 때의 클릭 확률"로 읽는다.
 SCORE_POSITION = 1
 logger = logging.getLogger("uvicorn.error")
+# 로그 형식은 import 때 바꾸지 않는다. 서버 시작 명령의 --log-config serving/log_config.json이 정한다(serving/Dockerfile).
 Reason = Literal["READER_FEATURES_NOT_FOUND", "ARTICLE_FEATURES_NOT_FOUND", "UNKNOWN_ARTICLE"]
 
 
