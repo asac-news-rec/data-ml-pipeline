@@ -259,11 +259,13 @@ class Parity(unittest.TestCase):
             {"article_id": a, "category": "정치", "subcategory": None, "published_at": f"2026-12-09T00:{i:02d}:00+00:00"}
             for i, a in enumerate(IDS)]).replace("'", '"').replace("None", "null"))
         pool.load()
-        saved = {name: getattr(A.app.state, name, None) for name in ("ready", "store", "model", "pool", "lists", "articles")}
+        saved = {name: getattr(A.app.state, name, None) for name in ("ready", "store", "router", "pool", "lists", "articles")}
         results = []
         try:
             A.app.state.ready, A.app.state.store, A.app.state.pool = True, self.store, pool
-            A.app.state.model = MagicMock(version="pctr@test", predict=predict)
+            from serving.ab import Arm, Config, Router
+            A.app.state.router = Router(Config("e", "s", (Arm("control", "pctr", "champion", 100),)),
+                                        {"control": MagicMock(version="pctr@test", predict=predict)})
             with patch.object(A, "datetime", MagicMock(now=MagicMock(return_value=NOW))):
                 for cache in (None, self.warm_cache()):
                     A.app.state.articles, A.app.state.lists = cache, R.MemoryLists()
