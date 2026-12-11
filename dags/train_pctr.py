@@ -4,9 +4,10 @@ train_pctr Pod 하나가 training set을 만들고 바로 학습한다(파일을
 종료 코드 98(champion 유지)·99(클릭 부족)는 skipped가 된다.
 restart_inference_server는 학습 결과와 상관없이(trigger_rule=all_done) 매번 돈다.
 학습이 실패하면 train_result가 upstream_failed가 되어 DAG run은 실패로 남는다.
-MLflow pctr@champion 버전과 추론 서버 Deployment의 annotation(news-rec/champion-version)이 다를 때만 재시작한다.
+MLflow pctr@champion·pctr@challenger 버전과 추론 서버 Deployment의 annotation(news-rec/champion-version,
+값은 "champion" 또는 "champion,challenger")이 다를 때만 재시작한다(A/B arm마다 다른 alias를 읽는다, serving/ab.yaml).
 그래서 alias를 옮긴 직후 Pod가 죽거나 재시작이 실패해도, 다음 실행(재시도·다음 날)이 다시 맞춘다.
-추론 서버는 시작할 때만 models:/pctr@champion을 읽으므로 재시작해야 새 모델이 나간다.
+추론 서버는 시작할 때만 models:/pctr@champion·@challenger를 읽으므로 재시작해야 새 모델이 나간다.
 새 Pod가 준비되지 않으면 쿠버네티스가 이전 Pod를 남겨 두고, 이 DAG는 실패한다.
 
 Airflow Variables:
@@ -39,6 +40,7 @@ SERVICE_ACCOUNT = os.environ.get("FEAST_WORK_SERVICE_ACCOUNT", "airflow-task")
 REQUIRED_VARS = ["train_work_image", "gcp_project_id", "feast_registry_path",
                  "feast_bq_temp_dataset", "mlflow_tracking_uri"]
 ROLLOUT_TIMEOUT_S = 600
+# 이름은 A/B 전과 같게 둔다(이미 붙은 annotation과 비교하려고). 값은 "champion" 또는 "champion,challenger" 버전이다.
 VERSION_ANNOTATION = "news-rec/champion-version"
 
 
@@ -58,16 +60,17 @@ def rollout_done(deployment) -> bool:
             and (status.available_replicas or 0) == want)
 
 
-def champion_version(tracking_uri: str, model_name: str = "pctr") -> str | None:
-    """MLflow REST로 champion 버전을 읽는다. alias가 없으면 None. Airflow 이미지에 mlflow 패키지가 없어도 된다."""
-    query = urllib.parse.urlencode({"name": model_name, "alias": "champion"})
+def alias_version(tracking_uri: str, alias: str = "champion", model_name: str = "pctr") -> str | None:
+    """MLflow REST로 alias(champion·challenger)의 버전을 읽는다. alias가 없으면 None.
+    Airflow 이미지에 mlflow 패키지가 없어도 된다."""
+    query = urllib.parse.urlencode({"name": model_name, "alias": alias})
     url = f"{tracking_uri.rstrip('/')}/api/2.0/mlflow/registered-models/alias?{query}"
     try:
         with urllib.request.urlopen(url, timeout=30) as response:
             return str(json.load(response)["model_version"]["version"])
     except urllib.error.HTTPError as exc:
         # 등록 모델이 없으면 404 RESOURCE_DOES_NOT_EXIST, 모델은 있는데 alias만 없으면 400 INVALID_PARAMETER_VALUE.
-        # training/train_lgbm.py의 log_mlflow와 같은 기준으로 둘 다 "champion 없음"으로 본다. 나머지는 장애다.
+        # training/train_lgbm.py의 log_mlflow와 같은 기준으로 둘 다 "alias 없음"으로 본다. 나머지는 장애다.
         try:
             code = json.loads(exc.read() or b"{}").get("error_code")
         except ValueError:
@@ -83,11 +86,32 @@ def uses_model_uri(deployment) -> bool:
                for container in deployment.spec.template.spec.containers for env in (container.env or []))
 
 
+def serving_versions(tracking_uri: str) -> str | None:
+    """추론 서버가 읽어야 할 버전들. "6"(challenger 없음) 또는 "6,5"(champion,challenger). champion이 없으면 None.
+
+    추론 서버는 A/B arm마다 champion·challenger alias를 시작할 때 읽는다(serving/ab.yaml).
+    둘 중 하나라도 바뀌면 재시작해야 한다. challenger가 없을 때는 예전 annotation("6")과 같은 값이다.
+    """
+    champion = alias_version(tracking_uri, "champion")
+    if champion is None:
+        return None
+    challenger = alias_version(tracking_uri, "challenger")
+    return champion if challenger is None else f"{champion},{challenger}"
+
+
+def describe(versions: str | None) -> str:
+    """annotation 값 "6,5" → "champion v6, challenger v5". 로그용."""
+    if not versions:
+        return "버전 표시 없음"
+    champion, _, challenger = versions.partition(",")
+    return f"champion v{champion}, challenger " + (f"v{challenger}" if challenger else "없음")
+
+
 def restart_inference_server(**context) -> None:
-    """champion 버전과 추론 서버 annotation이 다를 때만 재시작하고, 새 Pod가 준비될 때까지 기다린다."""
+    """champion·challenger 버전과 추론 서버 annotation이 다를 때만 재시작하고, 새 Pod가 준비될 때까지 기다린다."""
     from kubernetes import client, config
 
-    version = champion_version(Variable.get("mlflow_tracking_uri"))
+    version = serving_versions(Variable.get("mlflow_tracking_uri"))
     if version is None:
         raise AirflowSkipException("MLflow에 pctr@champion이 아직 없다")
     config.load_incluster_config()
@@ -96,20 +120,20 @@ def restart_inference_server(**context) -> None:
     name = Variable.get("inference_deployment", default_var="inference-server")
     deployment = apps.read_namespaced_deployment(name, namespace)
     if not uses_model_uri(deployment):
-        raise AirflowSkipException(f"{namespace}/{name}에 MODEL_URI가 없다. 재시작해도 champion v{version}을 읽지 않는다")
+        raise AirflowSkipException(f"{namespace}/{name}에 MODEL_URI가 없다. 재시작해도 {describe(version)}을 읽지 않는다")
     serving = (deployment.spec.template.metadata.annotations or {}).get(VERSION_ANNOTATION)
     if serving == version and rollout_done(deployment):
-        raise AirflowSkipException(f"{namespace}/{name}이 이미 champion v{version}을 서빙한다")
+        raise AirflowSkipException(f"{namespace}/{name}이 이미 {describe(version)}을 서빙한다")
     if serving != version:
         # 재시작 annotation과 버전 annotation을 한 번에 바꾼다. 롤아웃이 실패해도 다음 실행이 다시 기다린다.
         now = datetime.now(timezone.utc).isoformat()
         apps.patch_namespaced_deployment(name, namespace, {"spec": {"template": {"metadata": {"annotations": {
             "kubectl.kubernetes.io/restartedAt": now, VERSION_ANNOTATION: version}}}}})
-        print(f"{namespace}/{name} 재시작: champion v{serving} → v{version}")
+        print(f"{namespace}/{name} 재시작: {describe(serving)} → {describe(version)}")
     deadline = time.monotonic() + ROLLOUT_TIMEOUT_S
     while time.monotonic() < deadline:
         if rollout_done(apps.read_namespaced_deployment(name, namespace)):
-            print(f"{namespace}/{name} 재시작 끝 (champion v{version})")
+            print(f"{namespace}/{name} 재시작 끝 ({describe(version)})")
             return
         time.sleep(10)
     raise AirflowException(f"{namespace}/{name}의 새 Pod가 {ROLLOUT_TIMEOUT_S}초 안에 준비되지 않았다")

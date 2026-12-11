@@ -138,11 +138,11 @@ def decode_cursor(cursor: str) -> tuple[str, int]:
 
 
 def save_ranking(lists, reader_id: str, category, subcategory, model_version: str,
-                 ranked: list[tuple[str, float]]) -> str:
+                 ranked: list[tuple[str, float]], ab_arm: str | None = None) -> str:
     list_id = secrets.token_urlsafe(12)
     lists.set(KEY_PREFIX + list_id, json.dumps({
         "reader_id": reader_id, "category": category, "subcategory": subcategory,
-        "model_version": model_version, "items": ranked,
+        "model_version": model_version, "ab_arm": ab_arm, "items": ranked,
     }), LIST_TTL_S)
     return list_id
 
