@@ -13,6 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from feast import FeatureStore
+from feast.repo_config import load_repo_config
 from pydantic import BaseModel, Field, field_validator
 
 from . import examples
@@ -21,6 +22,7 @@ from .ab import load_router
 from .model import check_scores
 from .recommend import (CandidatePool, CursorError, decode_cursor, load_ranking, make_lists, page,
                         save_ranking)
+from .refresh import running
 
 ROOT = Path(__file__).resolve().parents[1]
 # /v1/recommend가 점수를 낼 때 모든 후보에 넣는 position 피처 값. 응답·반환 기록의 position은 정렬 뒤 순번이다.
@@ -152,7 +154,12 @@ class RankResponse(BaseModel):
 def load_store() -> FeatureStore:
     repo = Path(os.environ.get("FEAST_REPO_PATH", ROOT / "features/feast/feature_repo"))
     fs_yaml = os.environ.get("FEAST_FS_YAML", "feature_store.gcp.yaml")
-    return FeatureStore(repo_path=str(repo), fs_yaml_file=str(repo / fs_yaml))
+    config = load_repo_config(repo, repo / fs_yaml)
+    # registry 캐시를 만료시키지 않는다(0 = 무기한). 만료되면 그 요청 안에서 GCS를 다시 읽는다(Feast 기본 600초).
+    # 다시 읽기는 serving/refresh.py가 요청 밖에서 새 store로 바꿔 끼운다. yaml은 Airflow materialize·학습과 같이 쓰므로
+    # 서빙에서만 여기서 바꾼다.
+    config.registry.cache_ttl_seconds = 0
+    return FeatureStore(repo_path=str(repo), config=config)
 
 
 @asynccontextmanager
@@ -172,7 +179,9 @@ async def lifespan(app: FastAPI):
         # 프로세스를 끝내 재시작에 맡긴다. 원인은 로그에만 남긴다.
         logger.exception("추론 서버 준비 실패")
         raise
-    yield
+    # 후보 목록·Feast registry는 요청 밖 백그라운드 작업이 다시 읽는다(serving/refresh.py). 종료 때 작업을 취소한다.
+    async with running(app, load_store, logger):
+        yield
 
 
 DESCRIPTION = """뉴스 WAS가 추천순 피드를 만들 때 부르는 API. WAS는 `POST /v1/recommend` 하나만 부른다.
@@ -252,33 +261,40 @@ def healthz() -> dict:
 
 @app.get("/readyz", include_in_schema=False, responses=UNAVAILABLE, summary="요청을 받을 준비 확인(쿠버네티스용)")
 def readyz() -> dict:
-    """시작할 때 모델과 Feast 정의를 읽었으면 200, 읽기 전이면 503. 쿠버네티스 readiness가 부르고 WAS는 부르지 않는다.
+    """모델·Feast 정의·후보 목록을 다 읽었으면 200, 하나라도 읽기 전이면 503. 쿠버네티스 readiness가 부르고 WAS는 부르지 않는다.
 
-    읽기에 실패하면 프로세스가 끝나고 쿠버네티스가 다시 띄운다.
+    모델·Feast 정의 읽기에 실패하면 프로세스가 끝나고 쿠버네티스가 다시 띄운다.
+    후보 목록은 첫 읽기에 실패해도 프로세스는 살아 있고 serving/refresh.py가 REFRESH_RETRY_S초마다 다시 읽는다.
+    처음 읽을 때까지 503이라 롤링 배포 중에는 이전 Pod가 계속 트래픽을 받는다.
+    한 번 읽은 뒤 다시 읽기가 실패하면 이전 목록을 쓰므로 200을 유지한다(모든 Pod가 같이 빠지지 않게).
 
-    Valkey 접속은 확인하지 않는다. Valkey 장애는 /v1/rank의 503으로 드러난다.
+    Valkey 접속은 확인하지 않는다. Valkey 장애는 /v1/recommend의 503으로 드러난다.
     """
-    if not app.state.ready:
+    if not app.state.ready or app.state.pool.loaded_at is None:
         raise HTTPException(503, detail="not ready")
     return {"status": "ready", "model_versions": app.state.router.versions()}
 
 
 @app.get("/v1/model", include_in_schema=False, responses=UNAVAILABLE, summary="올라간 모델 버전(운영 확인용)")
 def model_version() -> dict:
-    """A/B arm별로 올라간 모델 버전. 사람이 확인할 때 쓰고 WAS는 부르지 않는다(/v1/recommend 응답에 들어 있다).
+    """A/B arm별로 올라간 모델 버전과 후보 목록·Feast registry를 마지막으로 다시 읽은 시각. 사람이 확인할 때 쓰고 WAS는 부르지 않는다(/v1/recommend 응답에 들어 있다).
 
     ab_enabled가 false면 실험을 끈 상태이고 이때 응답 ab_arm은 모두 null이다. 이유는 disabled_reason에 있다
     (MODEL_URI 버전 고정 롤백이면 pinned_model_uri, treatment 모델을 못 읽었거나 control과 같은 버전이라 대체했으면 fallback_arms).
     arm_models는 ab.yaml이 arm마다 정한 MLflow 모델(models:/pctr@champion 등), model_versions는 실제로 읽은 버전이다.
+    refresh의 age_s가 interval_s보다 훨씬 크거나 consecutive_failures가 쌓이면 오래된 후보 목록·registry를 쓰고 있다.
     """
     if not app.state.ready:
         raise HTTPException(503, detail="not ready")
     router = app.state.router
+    refresh = getattr(app.state, "refresh", {})
     return {"experiment": router.config.experiment, "ab_enabled": router.disabled_reason is None,
             "disabled_reason": router.disabled_reason, "pinned_model_uri": router.pinned,
             "fallback_arms": list(router.fallback_arms), "model_versions": router.versions(),
             "arm_models": {arm.name: arm.uri for arm in router.config.arms},
-            "percents": {arm.name: arm.percent for arm in router.config.arms}}
+            "percents": {arm.name: arm.percent for arm in router.config.arms},
+            "candidates_generated_at": app.state.pool.generated_at,
+            "refresh": {name: status.snapshot() for name, status in refresh.items()}}
 
 
 @app.post("/v1/recommend", response_model=RecommendResponse, summary="추천 피드 한 페이지", responses={
@@ -311,7 +327,6 @@ def recommend(request: RecommendRequest = Body(openapi_examples=examples.RECOMME
 
     arm, model = app.state.router.pick(request.reader_id)
     try:
-        app.state.pool.refresh(logger)
         candidates = app.state.pool.pick(request.category, request.subcategory)
         ranked: list[tuple[str, float]] = []
         if candidates:

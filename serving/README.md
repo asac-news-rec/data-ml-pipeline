@@ -13,6 +13,8 @@ MODEL_PATH=models/lgbm.txt \
 uv run --frozen --extra serving uvicorn serving.app:app --host 0.0.0.0 --port 8080
 ```
 
+로컬에서도 `CANDIDATES_PATH`로 후보 목록 파일을 주지 않으면 `/readyz`가 503이다(후보 목록을 처음 읽을 때까지 준비 전).
+
 GCP(Valkey online store + MLflow 모델, arm마다 `serving/ab.yaml`의 모델):
 
 ```bash
@@ -45,7 +47,7 @@ docker build -f serving/Dockerfile -t <registry>/inference-server:<커밋 SHA 7�
 ## 추천 후보 목록
 
 `POST /v1/recommend`의 후보는 매시 `feast_materialize` DAG의 `export_candidates`가 쓰는 `candidates.json`이다(최근 7일 기사, 최신순).
-추천 서버는 이 파일을 5분마다 다시 읽는다. 위치는 `CANDIDATES_PATH`로 정하고, 없으면 `FEAST_REGISTRY_PATH`와 같은 폴더의
+추천 서버는 이 파일을 5분마다 요청 밖에서 다시 읽는다(아래 「GCS 읽기는 요청 밖에서」). 위치는 `CANDIDATES_PATH`로 정하고, 없으면 `FEAST_REGISTRY_PATH`와 같은 폴더의
 `candidates.json`을 읽는다. 정렬한 목록은 `VALKEY_HOST`의 `rec:list:*` 키에 30분 둔다(`VALKEY_HOST`가 없으면 메모리).
 
 | 환경변수 | 기본값 | 정하는 것 |
@@ -54,6 +56,46 @@ docker build -f serving/Dockerfile -t <registry>/inference-server:<커밋 SHA 7�
 | `CANDIDATE_LIMIT` | 200 | 한 번에 점수를 매길 최신 기사 수 |
 | `CANDIDATES_REFRESH_S` | 300 | 후보 목록을 다시 읽는 간격(초) |
 | `RANKED_LIST_TTL_S` | 1800 | 커서가 유효한 시간(초) |
+
+## GCS 읽기는 요청 밖에서
+
+요청은 메모리에 있는 후보 목록(`app.state.pool`)과 Feast store(`app.state.store`)만 쓰고 GCS를 부르지 않는다.
+GCS에서 다시 읽는 일은 `serving/refresh.py`의 백그라운드 작업 2개가 `asyncio.to_thread`로 이벤트 루프 밖 스레드에서 한다.
+
+| 읽는 것 | 시작할 때 | 다시 읽기 | 반영까지 최대 | 실패하면 |
+|---|---|---|---|---|
+| 후보 목록 `candidates.json` | `lifespan`에서 한 번 | `CANDIDATES_REFRESH_S`(300)초마다 `CandidatePool.load()` | 300초 | 이전 목록을 쓰고 `REFRESH_RETRY_S`(30)초 뒤 다시 읽는다 |
+| Feast registry `registry.pb` | `lifespan`에서 한 번 | `FEAST_REGISTRY_REFRESH_S`(600)초마다 새 `FeatureStore`를 만들어 registry를 읽은 뒤 `app.state.store`를 바꿔 끼운다 | 600초 | 쓰던 store를 그대로 두고 `REFRESH_RETRY_S`초 뒤 다시 읽는다 |
+
+- 후보 목록을 시작할 때 못 읽어도 서버는 뜬다. 처음 읽을 때까지 `/readyz`가 503이라 쿠버네티스가 이 Pod로 트래픽을 보내지 않는다. `REFRESH_RETRY_S`초마다 다시 읽고, 읽으면 `/readyz`가 200이 된다. 롤링 배포(`replicas: 1`, `maxSurge`·`maxUnavailable` 25%라 Pod 수로는 1·0)에서는 그동안 이전 Pod가 계속 받는다.
+- 배포가 아닌 재시작(OOM, 노드 교체)이면 이전 Pod가 없다. 후보 목록을 읽을 때까지 Service에 ready 엔드포인트가 없어 WAS는 503 대신 연결 실패를 받는다. WAS는 둘을 같은 fallback으로 처리한다(`/v1/recommend` 설명의 오류 표).
+- 한 번 읽은 뒤의 다시 읽기 실패는 `/readyz`를 바꾸지 않는다. 이전 목록으로 계속 추천한다.
+- registry를 시작할 때 못 읽으면 프로세스가 끝나고 쿠버네티스가 다시 띄운다.
+- `serving/app.py` `load_store()`는 서빙 store만 registry `cache_ttl_seconds`를 0(만료 없음)으로 바꾼다. Feast 0.68 기본값 600초면 만료된 뒤 첫 요청이 그 안에서 registry를 다시 받는다. `feature_store.gcp.yaml`은 Airflow materialize·학습도 쓰므로 고치지 않는다.
+- Feast 0.68 파일 registry(`feast.infra.registry.registry.Registry`)는 `cache_mode: thread`를 줘도 백그라운드 갱신을 하지 않는다. 쓰던 store의 `refresh_registry()`는 registry 잠금을 잡은 채 GCS를 읽어 그동안 요청이 기다린다. 그래서 새 store로 바꿔 끼운다.
+- `serving/features.py` `fetch_online()`은 `get_feature_service(SERVICE, allow_cache=True)`로 부른다. Feast 기본값 `allow_cache=False`는 부를 때마다 registry를 GCS에서 새로 받는다(bucket 조회·존재 확인·다운로드 3번).
+- 시작할 때도 registry를 읽은 뒤 요청을 받기 전에(`lifespan`의 `yield` 전) 같은 방법으로 Valkey 연결을 미리 연다. 실패하거나 `VALKEY_WARMUP_TIMEOUT_S`(5)초 안에 안 끝나도 서버는 뜬다(WARNING 로그). `feature_store.gcp.yaml`의 `connection_string`에 `socket_connect_timeout`이 없어, 패킷이 응답 없이 버려지면 OS TCP 연결 시간 초과(Linux 약 2분)까지 기다리기 때문이다. 그동안 `/healthz`도 응답하지 않아 liveness가 Pod를 다시 띄울 수 있다.
+- registry를 다시 읽은 새 store는 바꿔 끼우기 전에 `fetch_online`을 없는 독자·기사 1건으로 불러 Valkey 연결을 미리 연다(`warm_online`). Feast 0.68 `RedisOnlineStore`는 클라이언트를 처음 읽을 때 만들기 때문에, 안 하면 바꿔 끼운 뒤 첫 요청이 연결을 연다. 미리 열기에 실패해도 바꿔 끼운다(WARNING 로그).
+- 쓰던 store의 Valkey 연결은 닫지 않는다. 바꿔 끼우는 순간 쓰던 store로 처리 중인 요청이 있을 수 있고, Feast 0.68에는 동기 Redis 클라이언트를 닫는 API가 없다(`FeatureStore.close()` → `OnlineStore.close()`는 아무것도 하지 않는다). 쓰던 store가 수거되면 redis-py `Connection.__del__`이 닫는다.
+- 서버가 끝나면 작업 2개를 취소한다.
+
+### 다시 읽기가 오래 실패할 때 알아채기
+
+- 실패할 때마다 ERROR 로그를 남긴다. 메시지에 연속 실패 수와 마지막 성공 뒤 지난 초가 들어간다(예: `Feast registry 다시 읽기 실패(연속 120번, 마지막 성공 3600.2초 전)`). 같은 값이 `extra`의 `refresh_job`·`consecutive_failures`·`last_success_age_s`에도 있어 JSON 로그(#89)에서는 field가 된다.
+- `GET /v1/model`의 `refresh`에 작업별 `last_success_at`·`age_s`·`consecutive_failures`·`interval_s`가 있다. `age_s`가 `interval_s`보다 훨씬 크면 오래된 후보 목록·registry를 쓰고 있다. `candidates_generated_at`은 DAG가 후보 목록을 만든 시각이다.
+
+```bash
+curl localhost:8080/v1/model
+# {"ab_enabled": true, "model_versions": {"control": "...", "treatment": "..."}, ..., "candidates_generated_at": "...",
+#  "refresh": {"candidates": {"last_success_at": "...", "age_s": 12.3, "consecutive_failures": 0, "interval_s": 300},
+#              "registry": {"last_success_at": "...", "age_s": 3600.2, "consecutive_failures": 120, "interval_s": 600}}}
+```
+
+| 환경변수 | 기본값 | 정하는 것 |
+|---|---|---|
+| `FEAST_REGISTRY_REFRESH_S` | 600 | Feast registry를 다시 읽는 간격(초) |
+| `REFRESH_RETRY_S` | 30 | 다시 읽기에 실패했을 때 다음 시도까지(초) |
+| `VALKEY_WARMUP_TIMEOUT_S` | 5 | 시작할 때 Valkey 연결을 미리 여는 데 기다리는 상한(초) |
 
 ## API 명세
 
@@ -136,4 +178,4 @@ curl -X POST localhost:8080/v1/rank -H 'content-type: application/json' -d '{
 - `features_as_of`는 온라인 store의 피처 기준 시각을 읽을 수 있게 되면 바꾼다. 지금은 `request_time`으로 둔다.
 - `context.device`는 현재 피처에 없어서 받기만 하고 쓰지 않는다. `/v1/recommend`에는 없다.
 - OpenAPI에는 WAS가 부르는 `/v1/recommend`만 나온다. `/healthz`·`/readyz`·`/v1/model`·`/v1/rank`는 운영·확인용이라 숨겼다.
-- 시작할 때 모델이나 Feast 정의를 못 읽으면 프로세스가 끝난다. 쿠버네티스가 다시 띄우므로 MLflow·GCS가 잠깐 안 돼도 손으로 Pod를 지우지 않아도 된다.
+- 시작할 때 모델이나 Feast 정의(registry)를 못 읽으면 프로세스가 끝난다. 쿠버네티스가 다시 띄우므로 MLflow·GCS가 잠깐 안 돼도 손으로 Pod를 지우지 않아도 된다.
