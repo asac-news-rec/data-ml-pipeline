@@ -86,7 +86,7 @@ GCS에서 다시 읽는 일은 `serving/refresh.py`의 백그라운드 작업 2�
 
 ```bash
 curl localhost:8080/v1/model
-# {"model_version": "...", "candidates_generated_at": "...",
+# {"ab_enabled": true, "model_versions": {"control": "...", "treatment": "..."}, ..., "candidates_generated_at": "...",
 #  "refresh": {"candidates": {"last_success_at": "...", "age_s": 12.3, "consecutive_failures": 0, "interval_s": 300},
 #              "registry": {"last_success_at": "...", "age_s": 3600.2, "consecutive_failures": 120, "interval_s": 600}}}
 ```
