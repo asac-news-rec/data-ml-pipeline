@@ -398,7 +398,8 @@ class Metrics(unittest.TestCase):
 
 class Matrix(unittest.TestCase):
     def rows(self, n):
-        df = pd.DataFrame({c: np.arange(n, dtype=float) for c in F.feature_names()[:9]})
+        from serving.matrix import HEAD
+        df = pd.DataFrame({c: np.arange(n, dtype=float) for c in HEAD})
         df["u_emb"] = [np.ones(768)] * n
         df["a_emb"] = [None] * n   # cold 임베딩
         return df
@@ -410,7 +411,7 @@ class Matrix(unittest.TestCase):
         with mock.patch.object(F, "to_matrix", wraps=F.to_matrix) as to_matrix:
             preds = F.predict_all(df, models)
         to_matrix.assert_called_once()
-        self.assertEqual(to_matrix.call_args.args[0].shape, (3, 11))
+        self.assertEqual(to_matrix.call_args.args[0].shape, (3, 10))   # 일반 8 + u_emb + a_emb
         np.testing.assert_array_equal(preds[2], [.3, .2, .1])
 
     def test_unknown_columns_without_legacy_support_fail(self):

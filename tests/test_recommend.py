@@ -128,10 +128,10 @@ class Recommend(unittest.TestCase):
         def fetch(store, reader_id, candidates, request_time, positions=None):
             self.fetched.append((reader_id, candidates, request_time, positions))
             return candidates
+        self.model.feature_names.return_value = ["control-columns"]
         self.patches = [patch.object(A, "fetch_online", side_effect=fetch),
-                        patch.object(A, "to_matrix", side_effect=lambda ids: ids)]
-        for p in self.patches:
-            p.start()
+                        patch.object(A, "to_matrix", side_effect=lambda ids, names=None: ids)]
+        self.to_matrix = [p.start() for p in self.patches][1]
         self.model.predict.side_effect = scores_by_id
 
     def tearDown(self):
@@ -153,6 +153,23 @@ class Recommend(unittest.TestCase):
         self.assertEqual(len(set(ids)), 30)
         self.assertEqual(len(self.fetched), 1)          # 다음 페이지는 점수를 다시 매기지 않는다
         self.assertEqual(self.fetched[0][2].tzinfo, timezone.utc)
+
+    def test_matrix_uses_arm_model_columns(self):
+        """행렬은 독자의 arm 모델 열로 만든다. to_matrix(online)로 되돌아가면 옛 열 모델(1,545열)이 503을 낸다.
+
+        /v1/recommend는 request_position을 넘기지 않는다(옛 열 모델은 position=1, serving/matrix.py LEGACY_FILL).
+        """
+        self.call(category="정치")
+        self.to_matrix.assert_called_once_with(self.to_matrix.call_args.args[0], ["control-columns"])
+        other = MagicMock(version="pctr_xgb@2")
+        other.feature_names.return_value = ["treatment-columns"]
+        other.predict.side_effect = self.model.predict.side_effect
+        A.app.state.router = Router(Config("e", "s", (Arm("treatment", "pctr_xgb", "champion", 100),)),
+                                    {"treatment": other})
+        A.app.state.lists = R.MemoryLists()
+        self.to_matrix.reset_mock()
+        self.call(category="정치")
+        self.to_matrix.assert_called_once_with(self.to_matrix.call_args.args[0], ["treatment-columns"])
 
     def test_arm_model_scores_and_next_page_keeps_first_arm(self):
         """독자의 arm 모델로 점수를 내고, 다음 페이지는 그사이 비율이 바뀌어도 첫 조회의 arm·모델을 쓴다."""

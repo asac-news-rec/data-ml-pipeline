@@ -28,11 +28,26 @@ class ModelLoad(unittest.TestCase):
         return model
 
     def test_gcs_version_is_generation(self):
-        self.assertEqual(self.load(feature_names()).version, "lgbm@gcs-7")
+        model = self.load(feature_names())
+        self.assertEqual(model.version, "lgbm@gcs-7")
+        self.assertEqual(model.feature_names(), feature_names())
+        self.assertFalse(model.legacy)
 
     def test_wrong_feature_order_fails(self):
         with self.assertRaises(RuntimeError):
             self.load(list(reversed(feature_names())))
+
+    def test_legacy_position_model_loads(self):
+        """position 열이 앞에 있는 옛 모델도 읽고, 그 열 순서를 기억한다."""
+        legacy = ["position"] + feature_names()
+        model = self.load(legacy)
+        self.assertEqual(model.feature_names(), legacy)
+        self.assertTrue(model.legacy)
+
+    def test_position_in_wrong_place_fails(self):
+        names = feature_names()
+        with self.assertRaises(RuntimeError):
+            self.load(names[:3] + ["position"] + names[3:])
 
     def load_mlflow(self, loaded, names, uri="models:/pctr@champion", client=None, loaded_uris=None):
         import sys
@@ -213,6 +228,31 @@ class MlflowRegistry(unittest.TestCase):
         with patch.object(mlflow.xgboost, "load_model", side_effect=xgb.core.XGBoostError("bad model")), \
                 self.assertRaisesRegex(RuntimeError, "모델 파일을 읽지 못한다"):
             M.Model("models:/pctr_xgb_bad@champion").load()
+
+    def test_legacy_position_models_load_in_both_flavors(self):
+        """position 열을 넣어 학습한 옛 모델(LightGBM·XGBoost)을 MLflow에서 읽고, 1,545열 입력으로 점수를 낸다."""
+        import lightgbm as lgb
+        import mlflow.lightgbm
+        import mlflow.xgboost
+        import xgboost as xgb
+
+        legacy = ["position"] + feature_names()
+        x = np.hstack([np.ones((len(self.x), 1)), self.x])
+        xgb_booster = xgb.train({"objective": "binary:logistic", "max_depth": 2},
+                                xgb.DMatrix(x, label=self.y, feature_names=legacy), 3)
+        lgb_booster = lgb.train({"objective": "binary", "verbose": -1, "num_leaves": 4},
+                                lgb.Dataset(x, label=self.y, feature_name=legacy), 3)
+        self.register("pctr_xgb_legacy", lambda m, **kw: mlflow.xgboost.log_model(m, model_format="json", **kw),
+                      xgb_booster)
+        self.register("pctr_legacy", mlflow.lightgbm.log_model, lgb_booster)
+        for uri, flavor, want in (
+                ("models:/pctr_xgb_legacy@champion", "xgboost", xgb_booster.inplace_predict(x[:7])),
+                ("models:/pctr_legacy@champion", "lightgbm", lgb_booster.predict(x[:7]))):
+            with self.subTest(uri=uri):
+                model = M.Model(uri)
+                model.load()
+                self.assertEqual((model.flavor, model.legacy, model.feature_names()), (flavor, True, legacy))
+                np.testing.assert_allclose(model.predict(x[:7]), want, rtol=1e-6)
 
     def test_xgboost_with_other_feature_order_fails(self):
         import mlflow.xgboost

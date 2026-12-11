@@ -27,8 +27,8 @@ ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))   # 학습 이미지는 저장소 전체를 /app에 둔다
 sys.path.insert(0, str(HERE))
 from serving.matrix import feature_names, to_matrix  # noqa: E402  (추론 서버와 같은 입력 행렬)
-from train_lgbm import (NOT_ENOUGH_CLICKS, NOT_PROMOTED, evaluate, sample_negatives,  # noqa: E402
-                        should_promote, split_calibration)
+from train_lgbm import (NOT_ENOUGH_CLICKS, NOT_PROMOTED, evaluate, evaluate_legacy_champion,  # noqa: E402
+                        sample_negatives, should_promote, split_calibration)
 
 DEFAULT_MODEL_NAME = "pctr_xgb"   # serving/ab.yaml treatment arm의 model, dags/train_pctr.py SERVING_ARMS와 같아야 한다
 
@@ -76,8 +76,11 @@ def calibrate(booster, x: np.ndarray, y: np.ndarray):
 
 
 def log_mlflow(booster, params: dict, metrics: dict, x_valid, y_valid, max_age_days: float,
-               min_auc: float, max_auc_drop: float, real_data: bool = True) -> bool:
-    """기록·등록하고 champion을 새 모델로 옮겼으면 True. 규칙은 train_lgbm.log_mlflow와 같다(challenger는 없다)."""
+               min_auc: float, max_auc_drop: float, real_data: bool = True, valid_df=None) -> bool:
+    """기록·등록하고 champion을 새 모델로 옮겼으면 True. 규칙은 train_lgbm.log_mlflow와 같다(challenger는 없다).
+
+    valid_df가 있으면 옛 열(position) champion도 같은 valid로 평가해 기록한다(train_lgbm.evaluate_legacy_champion).
+    """
     uri = os.environ.get("MLFLOW_TRACKING_URI")
     if not uri:
         print("MLFLOW_TRACKING_URI가 없어 파일만 저장했다")
@@ -90,7 +93,7 @@ def log_mlflow(booster, params: dict, metrics: dict, x_valid, y_valid, max_age_d
     mlflow.set_tracking_uri(uri)
     mlflow.set_experiment(os.environ.get("MLFLOW_EXPERIMENT", "pctr"))
     name, client = os.environ.get("MODEL_NAME", DEFAULT_MODEL_NAME), MlflowClient()
-    old, age_days, note, schema_changed = None, 0.0, "", False
+    old, age_days, note, schema_changed, legacy_metrics = None, 0.0, "", False, {}
     try:
         champion = client.get_model_version_by_alias(name, "champion")
     except MlflowException as exc:
@@ -100,15 +103,20 @@ def log_mlflow(booster, params: dict, metrics: dict, x_valid, y_valid, max_age_d
         champion = None
     if champion is not None:
         loaded = mlflow.xgboost.load_model(f"models:/{name}/{champion.version}")
-        if list(loaded.feature_names or []) != feature_names():
+        names = list(loaded.feature_names or [])
+        if names != feature_names():
+            # train_lgbm.log_mlflow와 같다. 등록만 하고 champion alias는 새 서빙 이미지 배포 뒤 사람이 옮긴다.
             schema_changed = True
             note = f"champion v{champion.version}과 피처 열이 다르다. "
+            old, legacy_metrics = evaluate_legacy_champion(scorer(loaded), names, valid_df, y_valid)
         else:
             old = evaluate(scorer(loaded), x_valid, y_valid)
             age_days = (time.time() - champion.creation_timestamp / 1000) / 86400
     promote, reason = should_promote(metrics, old, age_days, max_age_days, min_auc, max_auc_drop)
     if schema_changed:
-        promote, reason = False, "새 서빙 이미지 배포 뒤 champion alias를 직접 옮긴다"
+        # 옛 열 champion을 쟀으면(old) 그 비교 결과를 사람이 alias를 옮길지 정할 때 보게 남긴다.
+        compared = f"(position=1 입력 비교: {reason})" if old else ""
+        promote, reason = False, "새 서빙 이미지 배포 뒤 champion alias를 직접 옮긴다" + compared
     reason = note + reason
     if not real_data:
         promote, reason = False, "training set에 simulated 열이 없다(실제 로그 학습이 아니다). " + reason
@@ -118,6 +126,8 @@ def log_mlflow(booster, params: dict, metrics: dict, x_valid, y_valid, max_age_d
         mlflow.log_metrics(metrics)
         if old:
             mlflow.log_metrics({f"champion_{k}": v for k, v in old.items()})
+        if legacy_metrics:
+            mlflow.log_metrics(legacy_metrics)
         mlflow.set_tags({"promoted": promote, "promote_reason": reason, "model_type": "xgboost"})
         info = mlflow.xgboost.log_model(booster, name="model", registered_model_name=name, model_format="json")
     version = str(info.registered_model_version)
@@ -166,7 +176,9 @@ def main() -> None:
     x_fit, x_calib, x_valid = (to_matrix(df.iloc[i]) for i in (chosen, calib_idx, valid_idx))
     y_fit, y_calib, y_valid = y[chosen], y[calib_idx], y[valid_idx]
     simulated_rows = int(df["simulated"].sum()) if "simulated" in df else -1   # -1 = 실제 로그 학습이 아니다
-    del df   # 원본 표(임베딩 list 열)는 행렬을 만든 뒤 쓰지 않는다
+    # 옛 열(position) champion을 같은 valid로 재려고 valid 행만 남긴다(log_mlflow). 나머지 원본 표는 행렬을 만든 뒤 쓰지 않는다.
+    valid_df = df.iloc[valid_idx]
+    del df
 
     try:
         import xgboost as xgb
@@ -207,7 +219,7 @@ def main() -> None:
                "valid_rows": counts["valid"][0],
                "simulated_rows": simulated_rows}
     if not log_mlflow(final, params, metrics, x_valid, y_valid, args.champion_max_age_days,
-                      args.min_auc, args.max_auc_drop, real_data=simulated_rows >= 0):
+                      args.min_auc, args.max_auc_drop, real_data=simulated_rows >= 0, valid_df=valid_df):
         sys.exit(NOT_PROMOTED)
 
 

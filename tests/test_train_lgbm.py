@@ -90,7 +90,7 @@ class LogMlflow(unittest.TestCase):
     """MlflowClient를 mock으로 바꿔 champion 조회 실패·alias 이동을 확인한다."""
 
     def run_log(self, champion=None, error=None, champion_auc=0.70, new_auc=0.75,
-                champion_features=None, real_data=True):
+                champion_features=None, real_data=True, valid_df=None):
         from unittest import mock
 
         client = mock.MagicMock()
@@ -108,9 +108,11 @@ class LogMlflow(unittest.TestCase):
         modules = {"mlflow": mlflow, "mlflow.lightgbm": mlflow.lightgbm, "mlflow.exceptions": exceptions}
         with mock.patch.dict(sys.modules, modules), \
                 mock.patch.dict("os.environ", {"MLFLOW_TRACKING_URI": "http://mlflow"}), \
-                mock.patch.object(T, "evaluate", return_value={"valid_auc": champion_auc}):
+                mock.patch.object(T, "evaluate", return_value={"valid_auc": champion_auc}) as evaluate, \
+                mock.patch.object(T, "to_matrix", return_value="legacy-x") as to_matrix:
             promoted = T.log_mlflow(None, {}, {"valid_auc": new_auc}, None, None, 7, 0.55, 0.02,
-                                    real_data=real_data)
+                                    real_data=real_data, valid_df=valid_df)
+        self.evaluate, self.to_matrix = evaluate, to_matrix
         return promoted, client, mlflow
 
     def champion(self):
@@ -159,6 +161,39 @@ class LogMlflow(unittest.TestCase):
         client.set_registered_model_alias.assert_not_called()
         mlflow.lightgbm.log_model.assert_called_once()   # 등록은 한다
 
+    def test_legacy_position_champion_is_measured_but_not_promoted(self):
+        """옛 champion(position 열)은 그 열 순서로 같은 valid를 재서 기록한다. alias는 사람이 옮긴다.
+
+        비교 기준(champion_valid_auc)은 position=1 입력(/v1/recommend가 넣는 값), 참고 값은 기록된 노출 자리 입력이다.
+        """
+        from unittest import mock
+        legacy = ["position"] + T.feature_names()
+        valid = {"position": [3, 1]}
+        promoted, client, mlflow = self.run_log(champion=self.champion(), champion_auc=0.60, new_auc=0.75,
+                                                champion_features=legacy, valid_df=valid)
+        self.assertFalse(promoted)
+        client.set_registered_model_alias.assert_not_called()
+        self.assertEqual(self.to_matrix.call_args_list,
+                         [mock.call(valid, legacy), mock.call(valid, legacy, request_position=True)])
+        self.assertEqual(self.evaluate.call_count, 2)
+        mlflow.log_metrics.assert_any_call({"champion_valid_auc": 0.60})
+        mlflow.log_metrics.assert_any_call({"champion_logged_position_valid_auc": 0.60})
+        reason = mlflow.set_tags.call_args.args[0]["promote_reason"]
+        self.assertIn("alias를 직접 옮긴다", reason)
+        self.assertIn("0.6000 → 0.7500", reason)   # 사람이 볼 position=1 입력 비교 결과
+
+    def test_legacy_champion_without_logged_position_skips_reference_metric(self):
+        legacy = ["position"] + T.feature_names()
+        _, _, mlflow = self.run_log(champion=self.champion(), champion_features=legacy, valid_df={"label": [0]})
+        self.to_matrix.assert_called_once_with({"label": [0]}, legacy)
+        self.assertNotIn("champion_logged_position_valid_auc",
+                         {k for call in mlflow.log_metrics.call_args_list for k in call.args[0]})
+
+    def test_unknown_champion_features_are_not_measured(self):
+        self.run_log(champion=self.champion(), champion_features=["old_feature"], valid_df="valid-df")
+        self.to_matrix.assert_not_called()
+        self.evaluate.assert_not_called()
+
     def test_without_simulated_column_only_registers(self):
         promoted, client, mlflow = self.run_log(error="RESOURCE_DOES_NOT_EXIST", real_data=False)
         self.assertFalse(promoted)
@@ -175,6 +210,47 @@ class MatrixRows(unittest.TestCase):
         df["a_emb"] = [rng.random(DIM).astype(np.float32) for _ in range(6)]
         rows = np.array([1, 4, 5])
         np.testing.assert_array_equal(T.to_matrix(df.iloc[rows]), T.to_matrix(df)[rows])
+
+    def frame(self):
+        from serving.matrix import HEAD, DIM
+        rng = np.random.default_rng(1)
+        df = pd.DataFrame({c: rng.random(4) for c in HEAD})
+        df["position"] = [3, 7, 1, 20]
+        df["u_emb"] = [rng.random(DIM).astype(np.float32) for _ in range(4)]
+        df["a_emb"] = [rng.random(DIM).astype(np.float32) for _ in range(4)]
+        return df
+
+    def test_position_is_not_a_feature(self):
+        """11/29 멘토링: position은 추론 때 알 수 없어 피처에서 뺐다. training set에 열이 있어도 안 쓴다."""
+        self.assertNotIn("position", T.feature_names())
+        df = self.frame()
+        x = T.to_matrix(df)
+        self.assertEqual(x.shape, (4, len(T.feature_names())))
+        np.testing.assert_array_equal(x, T.to_matrix(df.assign(position=[1, 1, 1, 1])))
+
+    def test_legacy_names_fill_position_like_serving(self):
+        """옛 모델 열 순서면 position 자리에 추론 때 넣던 1을 채우고 나머지는 같다."""
+        df = self.frame()
+        legacy = T.to_matrix(df, ["position"] + T.feature_names())
+        np.testing.assert_array_equal(legacy[:, 0], np.ones(4, dtype=np.float32))
+        np.testing.assert_array_equal(legacy[:, 1:], T.to_matrix(df))
+
+    def test_request_position_uses_logged_position_for_legacy_only(self):
+        """request_position=True면 옛 열 모델의 position 자리에 df의 position(요청 순번·기록된 노출 자리)이 들어간다."""
+        from serving.matrix import is_legacy
+        df = self.frame()
+        names = ["position"] + T.feature_names()
+        legacy = T.to_matrix(df, names, request_position=True)
+        np.testing.assert_array_equal(legacy[:, 0], np.array([3, 7, 1, 20], dtype=np.float32))
+        np.testing.assert_array_equal(legacy[:, 1:], T.to_matrix(df))
+        # 지금 열 모델은 request_position과 상관없이 position을 쓰지 않는다.
+        np.testing.assert_array_equal(T.to_matrix(df, T.feature_names(), request_position=True), T.to_matrix(df))
+        self.assertTrue(is_legacy(names))
+        self.assertFalse(is_legacy(T.feature_names()))
+
+    def test_unknown_names_fail(self):
+        with self.assertRaises(ValueError):
+            T.to_matrix(self.frame(), list(reversed(T.feature_names())))
 
 
 if __name__ == "__main__":

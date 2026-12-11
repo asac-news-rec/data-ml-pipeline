@@ -25,8 +25,9 @@ from .recommend import (CandidatePool, CursorError, decode_cursor, load_ranking,
 from .refresh import running
 
 ROOT = Path(__file__).resolve().parents[1]
-# /v1/recommend가 점수를 낼 때 모든 후보에 넣는 position 피처 값. 응답·반환 기록의 position은 정렬 뒤 순번이다.
-# 후보 순서(최신순)가 점수에 섞이지 않고, 점수는 "1번 자리에 보였을 때의 클릭 확률"로 읽는다.
+# /v1/recommend가 Feast 요청 값 exposure_request.position에 넣는 값. 지금 열 모델은 position을 피처로 쓰지 않는다(11/29 멘토링).
+# 옛 모델(position 열을 넣어 학습한 pctr·pctr_xgb 버전)은 serving/matrix.py LEGACY_FILL로 같은 값(1)을 채워 읽는다.
+# 응답·반환 기록의 position은 점수로 정렬한 뒤의 순번이다.
 SCORE_POSITION = 1
 logger = logging.getLogger("uvicorn.error")
 Reason = Literal["READER_FEATURES_NOT_FOUND", "ARTICLE_FEATURES_NOT_FOUND", "UNKNOWN_ARTICLE"]
@@ -98,7 +99,8 @@ class RankRequest(BaseModel):
     reader_id: str = Field(description="익명 독자 ID(쿠키에서 검증한 reader_id). 독자 피처를 찾는 열쇠다.")
     candidates: list[str] = Field(min_length=1, max_length=200, description=(
         "점수를 매길 article_id 목록(news_articles.id, news- 뒤 16진수 32자). 1~200개, 권장 20~30개. "
-        "추천 전에 보여 줄 순서대로 넣는다. 이 순서가 모델의 position(1부터) 피처가 된다. 중복 없이 넣는다."))
+        "중복 없이 넣는다. 지금 모델은 넣는 순서를 점수에 쓰지 않는다(노출 자리는 피처가 아니다). "
+        "position 열을 넣어 학습한 옛 모델이 올라가 있는 동안만 이 순서(1부터)가 그 모델의 position 값이 된다."))
     context: Context = Field(description="요청 시점의 정보")
     top_k: int | None = Field(default=None, ge=1, description=(
         "점수 상위 몇 개를 돌려받을지. 1 이상, candidates 개수 이하. 생략하거나 null이면 점수를 낸 후보를 모두 돌려준다. "
@@ -197,7 +199,7 @@ DESCRIPTION = """뉴스 WAS가 추천순 피드를 만들 때 부르는 API. WAS
 
 처리 규칙
 - 후보 선정, 점수 계산, 정렬, 페이지 나누기, 페이지 간 중복·누락 방지는 추천 서버가 한다. WAS는 후보를 고르지 않는다.
-- 점수(`score`): 모든 후보가 1번 자리에 보였다고 보고 계산한 클릭 확률. 응답의 `position`은 점수로 정렬한 뒤의 순번이다.
+- 점수(`score`): 클릭 확률. 노출 자리(position)는 피처로 쓰지 않는다. position 열을 넣어 학습한 옛 모델이 올라가 있는 동안은 모든 후보가 1번 자리에 보였다고 보고 계산한다(이전과 같다). 응답의 `position`은 점수로 정렬한 뒤의 순번이다.
 - 후보: 해당 분류에서 최근 7일 안에 발행된 최신 기사 200개. 후보 목록은 매시 갱신되고 추천 서버는 5분마다 다시 읽는다.
 - 첫 조회 때 정렬한 목록을 30분 보관한다. 다음 페이지는 그 목록에서 이어서 꺼내므로 새 기사가 들어와도 중복·누락이 없다.
 - 최신순·조회수순·좋아요순은 WAS가 DB에서 직접 조회한다. 이 API는 추천순에만 쓴다.
@@ -282,6 +284,7 @@ def model_version() -> dict:
     ab_enabled가 false면 실험을 끈 상태이고 이때 응답 ab_arm은 모두 null이다. 이유는 disabled_reason에 있다
     (MODEL_URI 버전 고정 롤백이면 pinned_model_uri, treatment 모델을 못 읽었거나 control과 같은 버전이라 대체했으면 fallback_arms).
     arm_models는 ab.yaml이 arm마다 정한 MLflow 모델(models:/pctr@champion 등), model_versions는 실제로 읽은 버전이다.
+    legacy_position_arms는 position 열을 넣어 학습한 옛 모델을 쓰는 arm이다(serving/matrix.py LEGACY_FILL). 비어 있으면 모든 arm이 지금 열 모델이다.
     refresh의 age_s가 interval_s보다 훨씬 크거나 consecutive_failures가 쌓이면 오래된 후보 목록·registry를 쓰고 있다.
     """
     if not app.state.ready:
@@ -291,6 +294,7 @@ def model_version() -> dict:
     return {"experiment": router.config.experiment, "ab_enabled": router.disabled_reason is None,
             "disabled_reason": router.disabled_reason, "pinned_model_uri": router.pinned,
             "fallback_arms": list(router.fallback_arms), "model_versions": router.versions(),
+            "legacy_position_arms": [arm.name for arm in router.config.arms if router.models[arm.name].legacy],
             "arm_models": {arm.name: arm.uri for arm in router.config.arms},
             "percents": {arm.name: arm.percent for arm in router.config.arms},
             "candidates_generated_at": app.state.pool.generated_at,
@@ -330,10 +334,11 @@ def recommend(request: RecommendRequest = Body(openapi_examples=examples.RECOMME
         candidates = app.state.pool.pick(request.category, request.subcategory)
         ranked: list[tuple[str, float]] = []
         if candidates:
-            # 후보 순서(최신순)가 점수에 들어가지 않게 모두 같은 위치(SCORE_POSITION)에 보였다고 보고 점수를 낸다.
+            # Feast 요청 값 position은 모든 후보에 SCORE_POSITION을 넣는다(지금 열 모델은 점수에 쓰지 않는다).
             online = fetch_online(app.state.store, request.reader_id, candidates, datetime.now(timezone.utc),
                                   positions=[SCORE_POSITION] * len(candidates))
-            scores = check_scores(model.predict(to_matrix(online)), len(candidates))
+            # 행렬은 이 arm 모델의 열로 만든다. 옛 모델(position 열)은 position=1(LEGACY_FILL)을 받는다.
+            scores = check_scores(model.predict(to_matrix(online, model.feature_names())), len(candidates))
             # 점수가 같으면 후보 순서(최신순)를 지킨다
             order = sorted(range(len(candidates)), key=lambda i: -scores[i])
             ranked = [(candidates[i], float(scores[i])) for i in order]
@@ -389,7 +394,9 @@ def rank(request: RankRequest = Body(openapi_examples=examples.REQUESTS)) -> Ran
             [article_id for article_id, _ in known], request.context.request_time,
             [position for _, position in known],
         )
-        matrix = to_matrix(online)
+        # 옛 모델(position 열)은 이 PR 전처럼 요청 순번을 position으로 받는다(request_position=True).
+        # 같은 모델·같은 요청이면 추론 서버 이미지만 바꿔도 pctr·순위가 같다. 지금 열 모델은 순번을 쓰지 않는다.
+        matrix = to_matrix(online, model.feature_names(), request_position=True)
         pctrs = check_scores(model.predict(matrix), len(known))
     except Exception as exc:
         logger.exception("추론 실패 request_id=%s", request.request_id)

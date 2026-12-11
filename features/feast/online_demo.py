@@ -10,6 +10,7 @@
      (학습 때 본 피처 = 서빙 때 보는 피처인지 확인. 다르면 training-serving skew).
 """
 import argparse
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -20,7 +21,9 @@ from feast import FeatureStore
 
 from build_training_set import DIM, HEAD, SERVICE, to_matrix
 
-HERE = Path(__file__).parent
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1]))   # 저장소 루트. 실제 모델 입력 열은 serving/matrix.py가 정한다
+from serving.matrix import HEAD as MODEL_HEAD, feature_names  # noqa: E402
 DATA = HERE / "data"
 SOURCES = ["article_profile", "reader_profile", "reader_activity", "reader_article"]
 
@@ -91,7 +94,10 @@ def main() -> None:
     A, B = to_matrix(online), to_matrix(offline)
     same = np.allclose(np.nan_to_num(A, nan=-9), np.nan_to_num(B, nan=-9), atol=1e-5)
     print(f"\n온라인 vs 오프라인(같은 시각): {A.shape} 행렬 일치 = {same}")
-    print(f"  모델 입력 1행 = 일반 {len(HEAD)} + u_emb {DIM} + a_emb {DIM} = {A.shape[1]}열")
+    # 위 비교 행렬은 Feast가 돌려주는 열 전체(요청 값 position 포함, build_training_set.HEAD)다.
+    # 모델 입력은 position을 뺀 serving/matrix.py 열이다(11/29 멘토링).
+    print(f"  Feast 비교 행렬 = 일반 {len(HEAD)}(position 포함) + u_emb {DIM} + a_emb {DIM} = {A.shape[1]}열")
+    print(f"  모델 입력 1행 = 일반 {len(MODEL_HEAD)} + u_emb {DIM} + a_emb {DIM} = {len(feature_names())}열 (position 제외)")
     if not same:
         raise RuntimeError("온라인 피처와 오프라인 피처가 다르다 (training-serving skew)")
 

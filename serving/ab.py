@@ -72,7 +72,7 @@ class Router:
 
     다음 경우는 실험을 끈 상태다. pick()은 arm=None(실험 미참여)과 첫 arm 모델을 돌려준다.
     - pinned: MODEL_URI 버전 고정 롤백
-    - fallback_arms: alias가 없거나, 피처 열이 다르거나, 첫 arm과 같은 버전이라 첫 arm 모델로 대체한 arm. 한 arm만 null로 두면 그 arm의 독자만
+    - fallback_arms: alias가 없거나, 피처 열이 지금 열도 옛 열(position)도 아니거나, 첫 arm과 같은 버전이라 첫 arm 모델로 대체한 arm. 한 arm만 null로 두면 그 arm의 독자만
       빠져 남은 arm과 비교할 대상이 없다. 그래서 하나라도 대체하면 실험 전체를 끈다.
     """
 
@@ -121,10 +121,12 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
       Deployment env만 바꾸는 롤백을 지키려는 것이다.
     - 첫 arm(control) 모델은 꼭 있어야 한다. 없으면 시작하지 않는다.
     - 나머지 arm은 등록 모델·alias가 MLflow에 없거나, 다시 띄워도 못 읽는 모델(serving/model.py Model.load의 RuntimeError:
-      피처 열이 이 서버와 다름, 이미지에 xgboost 없음, xgboost가 모델 파일을 못 읽음)이면 첫 arm 모델로 점수를 내고
+      피처 열이 serving/matrix.py의 지금 열도 옛 열도 아님, 이미지에 xgboost 없음, xgboost가 모델 파일을 못 읽음)이면 첫 arm 모델로 점수를 내고
       실험을 끈다(fallback_arms, pick()이 arm=None). 첫 배포처럼 pctr_xgb@champion이 아직 없을 때가 이 경우다.
       treatment 하나 때문에 control 배포까지 막히지 않게 하려는 것이다.
       응답 ab_arm이 null이라 arm별 집계에서 빠지고, model_version에는 실제 모델이 실린다.
+    - arm끼리 피처 열이 달라도 된다. 옛 열(position이 맨 앞) 모델과 지금 열 모델은 둘 다 정상 모델이다(serving/matrix.py check_names).
+      두 arm이 모두 옛 열이거나 한 arm만 옛 열이어도 실험은 켜져 있다. serving/app.py가 arm 모델의 열로 행렬을 만든다.
     - 다른 URI의 arm이 같은 버전을 읽으면(같은 등록 모델의 alias를 arm별로 조회하는 사이에 train_lgbm이 alias를 옮김)
       두 arm 점수가 같으므로 위와 같이 실험을 끈다. 같은 URI를 쓰는 arm(설정상 A/A)은 그대로 둔다.
     - MLflow 장애처럼 그 밖의 실패는 숨기지 않고 시작을 멈춘다(쿠버네티스가 다시 띄운다).
@@ -149,7 +151,8 @@ def load_router(config: Config | None = None, make_model=Model) -> Router:
             try:
                 model.load()
             except Exception as exc:
-                # serving/model.py Model.load는 다시 띄워도 못 읽는 모델(피처 열 다름, xgboost 없음·못 읽음)에 RuntimeError를 낸다.
+                # serving/model.py Model.load는 다시 띄워도 못 읽는 모델(피처 열이 지금 열도 옛 열도 아님, xgboost 없음·못 읽음)에
+                # RuntimeError를 낸다. 옛 열(position) 모델은 정상으로 읽히므로 여기로 오지 않는다.
                 # MlflowException은 RuntimeError가 아니다.
                 if arm is first or not (is_missing_alias(exc) or type(exc) is RuntimeError):
                     raise

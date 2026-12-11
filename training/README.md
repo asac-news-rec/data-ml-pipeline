@@ -9,7 +9,7 @@ Feast training set(`features/feast/data/training_set.parquet`)으로 PCTR 모델
 
 두 스크립트는 모델만 다르다. 같은 training set, 같은 피처 열(`serving/matrix.py`), 같은 fit/calib/valid 분할·negative sampling(`train_xgb.py`가 `train_lgbm.py` 함수를 그대로 쓴다), 같은 Platt 보정, 같은 champion 교체 규칙(`should_promote`)이다. 아래 설명은 LightGBM 기준이고 XGBoost도 같다(차이는 「XGBoost」 절).
 
-입력은 일반 9열 + `u_emb` 768 + `a_emb` 768 + `label` + `split`이다. `label`은 impression 기준 클릭 여부다.
+입력은 일반 8열 + `u_emb` 768 + `a_emb` 768 + `label` + `split`이다. training set의 `position` 열은 모델 입력에 쓰지 않는다(11/29 멘토링, 추론 때 알 수 없는 값). `label`은 impression 기준 클릭 여부다.
 
 ## 실행
 
@@ -59,7 +59,28 @@ uv run --frozen --extra train python training/train_xgb.py \
 
 training set에 `simulated` 열이 없으면 등록만 하고 champion은 옮기지 않는다. `simulated` 열은 `training/build_training_set.py`가 실제 로그로 만들 때만 붙인다. 그래서 아래 예시처럼 `--training-set` 없이 로컬 가짜 로그로 학습한 모델은 champion이 되지 않는다.
 
-champion과 피처 열(이름·순서)이 다르면 새 모델을 등록만 하고 champion은 옮기지 않는다. 지금 떠 있는 추론 서버 이미지가 새 열을 읽지 못할 수 있기 때문이다. 피처를 바꿀 때는 학습 이미지 → 새 모델 등록 → 새 추론 서버 이미지 배포 → MLflow에서 그 버전에 champion alias를 직접 옮김 순서로 한다(`pctr`·`pctr_xgb` 둘 다). 다음 `train_pctr` 실행의 `restart_inference_server`가 바뀐 champion을 보고 추론 서버를 재시작한다. 이때 `pctr_xgb@champion`이 옛 피처 열 모델을 가리키면 새 추론 서버는 treatment arm도 LightGBM으로 점수를 내고 실험을 끈다. A/B를 다시 나누려면 `pctr_xgb`의 champion alias도 새 열 모델로 옮긴다. 추론 서버는 시작할 때 control 모델 피처 열이 `serving/matrix.py`와 다르면 뜨지 않는다.
+champion과 피처 열(이름·순서)이 다르면 새 모델을 등록만 하고 champion은 옮기지 않는다(종료 코드 98). 지금 떠 있는 추론 서버 이미지가 새 열을 읽지 못할 수 있기 때문이다. 피처를 바꿀 때는 새 열을 읽는 추론 서버 이미지를 먼저 배포하고, 그 뒤 MLflow에서 새 열 버전에 champion alias를 직접 옮긴다(`pctr`·`pctr_xgb` 각각). 다음 `train_pctr` 실행의 `restart_inference_server`가 바뀐 champion을 보고 추론 서버를 재시작한다. 추론 서버는 시작할 때 control 모델 피처 열이 `serving/matrix.py`의 지금 열도 옛 열도 아니면 뜨지 않고, treatment 모델이 그러면 실험을 끈다.
+
+### `position` 제거 전환 (11/29 멘토링)
+
+`position`을 넣어 학습한 버전(이 변경 전의 `pctr`·`pctr_xgb` 전부, 1,545열)이 옛 열 모델이다. 추론 서버는 옛 열 모델도 읽는다(`serving/matrix.py` `LEGACY_FILL`이 `position`을 1로 채운다). A/B arm마다 열이 달라도 되고(한 arm만 새 열), 실험은 꺼지지 않는다.
+
+순서:
+
+1. 추론 서버 이미지를 먼저 바꾼다. champion이 그대로라 `/v1/recommend` 점수는 바뀌지 않는다.
+2. 학습 이미지(`train_work_image`)를 바꾼다. 다음 02:30 학습부터 새 열(1,544열) 모델이 **등록만** 된다(`train`·`train_xgb` 모두 98 = skipped).
+3. MLflow run에서 새 모델 `valid_auc`와 `champion_valid_auc`를 비교하고 `champion` alias를 새 버전으로 직접 옮긴다. `pctr`와 `pctr_xgb`를 따로 옮겨도 된다. alias를 옮긴 다음 실행부터는 같은 열끼리 비교하므로 자동 교체로 돌아간다.
+
+alias를 옮기기 전에는 매일 새 버전이 등록만 되고 champion은 옛 열 모델에 머문다. 1번보다 3번을 먼저 하면(옛 추론 서버 이미지 + 새 열 champion) 추론 서버가 control 모델을 못 읽어 뜨지 않는다.
+
+옛 열 champion은 새 모델과 같은 `valid` 행으로 두 번 잰다(`train_lgbm.evaluate_legacy_champion`).
+
+| MLflow metric | 옛 champion에 넣은 `position` | 쓰임 |
+|---|---|---|
+| `champion_valid_auc`·`champion_valid_logloss` 등 | 모든 행 1 | **비교 기준**. `/v1/recommend`가 이 모델에 실제로 넣는 입력이다. 독자가 받는 순위가 이 점수로 정해진다 |
+| `champion_logged_position_valid_auc`·`_logloss` | training set에 기록된 노출 자리 | 참고. 옛 모델이 학습 때 받은 분포지만 추론 때는 만들 수 없는 입력이다 |
+
+기록된 노출 자리는 클릭과 상관이 커서(위쪽 카드가 더 많이 눌린다) 둘째 값이 더 높게 나온다. 새 모델을 둘째 값과 비교하면 추론에서 쓸 수 없는 정보로 얻은 점수 때문에 새 모델이 진 것으로 보인다. 그래서 alias는 첫째 값(`position`=1)과 비교해 정하고, 둘째 값은 `position`이 offline 지표를 얼마나 부풀렸는지 보는 용도다. run tag `promote_reason`에 `position`=1 입력 비교 결과가 들어 있다.
 
 입력 행렬(열 순서·결측 채우기)은 `serving/matrix.py` 하나를 추론 서버와 같이 쓴다. 학습 이미지는 저장소 전체를 `/app`에 두므로 `serving/matrix.py`도 들어 있다.
 
