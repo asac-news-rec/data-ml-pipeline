@@ -159,6 +159,12 @@ def load_store() -> FeatureStore:
     # 다시 읽기는 serving/refresh.py가 요청 밖에서 새 store로 바꿔 끼운다. yaml은 Airflow materialize·학습과 같이 쓰므로
     # 서빙에서만 여기서 바꾼다.
     config.registry.cache_ttl_seconds = 0
+    # materialize(Airflow feast_materialize)는 도는 동안 registry의 feature view 상태를 MATERIALIZING으로 바꿔 둔다.
+    # 그 registry를 읽은 서버는 기본값(false)이면 get_online_features가 ValueError를 내고 /v1/recommend가 503이 된다(#106).
+    # true면 Valkey에 마지막으로 적재된 값을 그대로 돌려준다. registry를 다시 읽는 10분 동안 상태가 굳어 있을 수 있어서 꼭 필요하다.
+    # Feast 0.68은 file registry에서 "typically has no effect" 경고를 내지만, 상태 검사(feast.utils._get_feature_views_to_use)는
+    # registry 종류와 상관없이 이 값을 본다(tests/test_serving_refresh.py에서 확인).
+    config.registry.serve_features_while_materializing = True
     return FeatureStore(repo_path=str(repo), config=config)
 
 
