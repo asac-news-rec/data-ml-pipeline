@@ -326,6 +326,43 @@ class Lifespan(unittest.TestCase):
         self.assertEqual(store.config.registry.cache_ttl_seconds, 0)
         yaml = (A.ROOT / "features/feast/feature_repo/feature_store.gcp.yaml").read_text()
         self.assertNotIn("cache_ttl", yaml)          # Airflow materialize·학습은 Feast 기본값 그대로
+        self.assertTrue(store.config.registry.serve_features_while_materializing)
+        self.assertNotIn("serve_features_while_materializing", yaml)
+
+    def test_serves_while_materializing(self):
+        """registry에 MATERIALIZING으로 적힌 feature view도 서빙 설정이면 조회 대상이 된다. Feast 기본값이면 ValueError(#106 현상)."""
+        import tempfile
+        from datetime import timedelta
+        from feast import Entity, FeatureView, Field, FileSource
+        from feast.feature_view import FeatureViewState
+        from feast.infra.registry.registry import Registry
+        from feast.types import Float32
+        from feast.utils import _get_feature_views_to_use
+
+        env = {"FEAST_FS_YAML": "feature_store.gcp.yaml", "FEAST_REGISTRY_PATH": "gs://bucket/feast/registry.pb",
+               "GCP_PROJECT_ID": "p", "FEAST_BQ_TEMP_DATASET": "d", "VALKEY_HOST": "localhost"}
+        with patch.dict("os.environ", env):
+            serving = A.load_store().config.registry
+        reader = Entity(name="reader", join_keys=["reader_id"])
+        view = FeatureView(name="reader_profile", entities=[reader], ttl=timedelta(days=1),
+                           schema=[Field(name="x", dtype=Float32)],
+                           source=FileSource(path="x.parquet", timestamp_field="ts"))
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, config in (("serving", serving), ("default", type(serving)())):
+                config = config.model_copy(update={"path": f"{tmp}/{name}.pb"})
+                registry = Registry("news_rec", config, tmp)
+                registry.apply_entity(reader, "news_rec")
+                registry.apply_feature_view(view, "news_rec")
+                stored = registry.get_feature_view("reader_profile", "news_rec")
+                stored.state = FeatureViewState.MATERIALIZING
+                registry.apply_feature_view(stored, "news_rec")
+                with self.subTest(name):
+                    if name == "serving":
+                        views, _ = _get_feature_views_to_use(registry, "news_rec", ["reader_profile:x"])
+                        self.assertEqual([v.name for v in views], ["reader_profile"])
+                    else:
+                        with self.assertRaisesRegex(ValueError, "MATERIALIZING"):
+                            _get_feature_views_to_use(registry, "news_rec", ["reader_profile:x"])
 
 
 if __name__ == "__main__":
