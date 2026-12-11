@@ -103,6 +103,7 @@ class Recommend(unittest.TestCase):
         A.app.state.model = MagicMock(version="pctr@3")
         A.app.state.pool = pool()
         A.app.state.lists = R.MemoryLists()
+        A.app.state.articles = None   # 기사 피처 캐시 없이 Feast로 모두 읽는 경로. 캐시 경로는 tests/test_serving_feature_cache.py
         self.fetched = []
 
         def fetch(store, reader_id, candidates, request_time, positions=None):
@@ -157,6 +158,18 @@ class Recommend(unittest.TestCase):
         self.assertEqual(result[0], result[1])                        # 기사별 점수는 같다
         for _, positions in sent:
             self.assertEqual(set(positions), {A.SCORE_POSITION})
+
+    def test_cache_path_scores_every_candidate_at_score_position(self):
+        """기사 피처 캐시가 있으면 cached_matrix로 입력 행렬을 만든다. position은 SCORE_POSITION 하나다."""
+        A.app.state.articles = cache = MagicMock()
+        with patch.object(A, "cached_matrix", side_effect=lambda store, articles, reader, candidates, t, position: candidates) as cached:
+            items = self.call(category="경제", size=5).items
+        self.assertEqual([i.article_id for i in items], [ARTICLES[i]["article_id"] for i in (44, 43, 42, 41, 40)])
+        store, articles, reader_id, candidates, request_time, position = cached.call_args.args
+        self.assertEqual((store, articles, reader_id, len(candidates), position),
+                         (A.app.state.store, cache, "r1", 15, A.SCORE_POSITION))
+        self.assertIsNotNone(request_time.tzinfo)
+        self.assertEqual(self.fetched, [])   # Feast로 모두 읽는 경로는 타지 않았다
 
     def test_size_20_returns_20_and_next_starts_after_last_returned(self):
         """후보 45개, size=20: 20 → 20 → 5개. 커서는 실제로 돌려준 마지막 기사 다음에서 이어진다."""

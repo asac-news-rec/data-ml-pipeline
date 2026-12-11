@@ -1,6 +1,6 @@
-"""요청 밖에서 도는 주기 갱신: 후보 목록(GCS candidates.json)과 Feast registry(GCS registry.pb).
+"""요청 밖에서 도는 주기 갱신: 후보 목록(GCS candidates.json), Feast registry(GCS registry.pb), 기사 피처 캐시(Valkey).
 
-요청은 app.state.pool·app.state.store에 지금 들어 있는 것만 읽고 GCS를 부르지 않는다.
+요청은 app.state.pool·app.state.store·app.state.articles에 지금 들어 있는 것만 읽고 GCS를 부르지 않는다.
 GCS 읽기는 asyncio.to_thread로 이벤트 루프 밖 스레드에서 한다. 실패하면 이전 것을 계속 쓰고
 RETRY_S초 뒤에 다시 해 본다. 서버가 끝나면 작업을 취소한다.
 작업마다 마지막 성공 시각과 연속 실패 수를 app.state.refresh에 두고 /v1/model이 보여 준다.
@@ -16,11 +16,16 @@ from .features import SERVICE, fetch_online
 from .recommend import REFRESH_S as CANDIDATES_REFRESH_S
 
 REGISTRY_REFRESH_S = int(os.environ.get("FEAST_REGISTRY_REFRESH_S", "600"))
+# 기사 피처 캐시(serving/features.py ArticleCache)에 새 후보 기사를 채우는 주기(초). 후보 목록 주기(300)보다 짧게 둔다.
+ARTICLES_REFRESH_S = int(os.environ.get("ARTICLE_FEATURES_REFRESH_S", "60"))
 RETRY_S = int(os.environ.get("REFRESH_RETRY_S", "30"))
 # 시작할 때 Valkey 연결을 미리 여는 데 기다리는 상한(초). feature_store.gcp.yaml의 connection_string에는
 # socket_connect_timeout이 없어, 패킷이 응답 없이 버려지면 OS TCP 연결 시간 초과(Linux 약 2분)까지 기다린다.
 # lifespan의 yield 전이라 그동안 /healthz도 응답하지 않으므로 liveness(30초 뒤부터 20초 간격 3번)보다 짧게 둔다.
 WARMUP_TIMEOUT_S = float(os.environ.get("VALKEY_WARMUP_TIMEOUT_S", "5"))
+# 시작할 때 기사 피처 캐시를 채우는 데 기다리는 상한(초). 후보 5,000건을 읽는 데 로컬 1초쯤 든다.
+# 이것도 yield 전이라 liveness보다 짧게 둔다. 넘으면 띄우고, 채우기는 스레드에서 이어진다.
+ARTICLES_WARMUP_TIMEOUT_S = float(os.environ.get("ARTICLE_FEATURES_WARMUP_TIMEOUT_S", "15"))
 # Valkey 연결을 미리 열 때 읽는 키. 없는 독자·기사라 피처는 비어 오고, 연결과 조회 경로만 한 번 탄다.
 WARMUP_READER = "warmup"
 WARMUP_ARTICLE = "news-" + "0" * 32
@@ -90,10 +95,20 @@ def warm_online(store) -> None:
 @asynccontextmanager
 async def running(app, load_store: Callable, logger, candidates_s: float = CANDIDATES_REFRESH_S,
                   registry_s: float = REGISTRY_REFRESH_S, retry_s: float = RETRY_S,
-                  warmup_timeout_s: float = WARMUP_TIMEOUT_S):
-    """시작할 때 후보 목록과 registry를 한 번 읽고 Valkey 연결을 미리 연 뒤, 서버가 도는 동안 주기 갱신 작업 2개를 띄운다."""
+                  warmup_timeout_s: float = WARMUP_TIMEOUT_S, articles_s: float = ARTICLES_REFRESH_S,
+                  articles_warmup_timeout_s: float = ARTICLES_WARMUP_TIMEOUT_S):
+    """시작할 때 후보 목록과 registry를 한 번 읽고 Valkey 연결을 미리 연 뒤, 서버가 도는 동안 주기 갱신 작업을 띄운다."""
     candidates, registry = Status(candidates_s), Status(registry_s)
     app.state.refresh = {"candidates": candidates, "registry": registry}
+    cache = getattr(app.state, "articles", None)   # 없으면 기사 피처 캐시를 쓰지 않는다(FEATURE_CACHE=0)
+    articles = Status(articles_s)
+    articles_first_wait_s = min(retry_s, articles_s)   # 시작할 때 못 채우면 곧 다시 채운다
+    connected = False
+
+    def refresh_articles() -> None:
+        # 후보 목록의 기사 피처를 Valkey에서 읽어 캐시에 채운다. 후보 목록을 못 읽었으면 채울 것이 없다.
+        cache.refresh(app.state.store, [article["article_id"] for article in app.state.pool.articles])
+
     first_wait_s = candidates_s
     try:
         await asyncio.to_thread(app.state.pool.load)
@@ -116,11 +131,22 @@ async def running(app, load_store: Callable, logger, candidates_s: float = CANDI
             # lifespan의 yield 전이라 첫 요청 전에 Valkey 연결을 연다. 안 하면 첫 /v1/recommend가 연결을 연다.
             # warmup_timeout_s초가 지나면 기다리지 않고 띄운다. 스레드는 연결 시간 초과까지 계속 돌다가 끝난다.
             await asyncio.wait_for(asyncio.to_thread(warm_online, app.state.store), warmup_timeout_s)
+            connected = True
         except TimeoutError:
             logger.warning("시작할 때 Valkey 연결을 %s초 안에 열지 못했다. 기다리지 않고 띄운다", warmup_timeout_s)
         except Exception:
             # Valkey 장애로 시작을 막지 않는다. 요청이 들어오면 그때 연결을 다시 시도한다.
             logger.warning("시작할 때 Valkey 연결을 미리 열지 못했다. 그대로 띄운다", exc_info=True)
+    if cache is not None and connected:
+        try:
+            # 첫 요청 전에 기사 피처 캐시를 채운다. 못 채워도 띄운다: 캐시에 없는 기사는 요청이 Feast로 읽어 값은 같고 느릴 뿐이다.
+            # articles_warmup_timeout_s초가 지나면 기다리지 않는다. 스레드는 계속 돌아 끝나면 캐시를 채운다.
+            await asyncio.wait_for(asyncio.to_thread(refresh_articles), articles_warmup_timeout_s)
+            articles.succeeded()
+            articles_first_wait_s = articles_s
+        except Exception:
+            articles.failed()
+            logger.warning("시작할 때 기사 피처 캐시를 채우지 못했다. %s초 뒤 다시 채운다", articles_first_wait_s, exc_info=True)
 
     def reload_store() -> None:
         # 쓰던 store의 refresh_registry()는 registry 잠금을 잡은 채 GCS를 읽어 그동안 요청이 기다린다.
@@ -143,6 +169,10 @@ async def running(app, load_store: Callable, logger, candidates_s: float = CANDI
                                   candidates)),
         asyncio.create_task(every(registry_s, reload_store, "Feast registry", logger, retry_s, status=registry)),
     ]
+    if cache is not None and app.state.store is not None:
+        app.state.refresh["article_features"] = articles
+        tasks.append(asyncio.create_task(every(articles_s, refresh_articles, "기사 피처 캐시", logger, retry_s,
+                                               articles_first_wait_s, articles)))
     try:
         yield tasks
     finally:

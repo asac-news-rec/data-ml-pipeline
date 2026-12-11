@@ -1,6 +1,7 @@
 """추천 서버. 뉴스 WAS의 POST /v1/recommend에 추천 순서의 기사 ID·점수를 돌려준다.
 
 /v1/rank(후보를 받아 점수만 매기기)는 내부 확인용으로 남긴다."""
+import gc
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -17,7 +18,7 @@ from feast.repo_config import load_repo_config
 from pydantic import BaseModel, Field, field_validator
 
 from . import examples
-from .features import ARTICLE_ID, fetch_online, missing_flags, to_matrix
+from .features import ARTICLE_ID, ArticleCache, cached_matrix, fetch_online, missing_flags, to_matrix
 from .model import Model, check_scores
 from .recommend import (CandidatePool, CursorError, decode_cursor, load_ranking, make_lists, page,
                         save_ranking)
@@ -159,6 +160,8 @@ async def lifespan(app: FastAPI):
     app.state.model = None
     app.state.pool = CandidatePool()
     app.state.lists = make_lists()
+    # 후보 기사의 온라인 피처를 메모리에 둔다(serving/features.py). FEATURE_CACHE=0이면 끄고 요청마다 Feast로 모두 읽는다.
+    app.state.articles = ArticleCache() if os.environ.get("FEATURE_CACHE", "1") != "0" else None
     try:
         app.state.store = load_store()
         model = Model()
@@ -172,6 +175,10 @@ async def lifespan(app: FastAPI):
         raise
     # 후보 목록·Feast registry는 요청 밖 백그라운드 작업이 다시 읽는다(serving/refresh.py). 종료 때 작업을 취소한다.
     async with running(app, load_store, logger):
+        # 시작하며 만든 객체(라이브러리·registry·후보 목록·기사 피처 캐시)를 GC 검사 대상에서 뺀다.
+        # 안 빼면 전체 GC(2세대)가 돌 때마다 이 객체들을 다 훑어 그 요청이 100ms 넘게 멈춘다(로컬 측정, serving/README.md).
+        gc.collect()
+        gc.freeze()
         yield
 
 
@@ -280,6 +287,14 @@ def model_version() -> dict:
             "refresh": {name: status.snapshot() for name, status in refresh.items()}}
 
 
+def recommend_matrix(store, articles: ArticleCache | None, reader_id: str, candidates: list[str], request_time):
+    """/v1/recommend의 모델 입력 행렬. 기사 피처 캐시가 있으면 쓰고, 없으면 Feast로 모두 읽는다. 두 경로의 값은 같다."""
+    if articles is not None:
+        return cached_matrix(store, articles, reader_id, candidates, request_time, SCORE_POSITION)
+    return to_matrix(fetch_online(store, reader_id, candidates, request_time,
+                                  positions=[SCORE_POSITION] * len(candidates)))
+
+
 @app.post("/v1/recommend", response_model=RecommendResponse, summary="추천 피드 한 페이지", responses={
     200: documented(RecommendResponse, "추천 순서의 기사 ID·점수. 신규 독자도 200이다.", examples.RECOMMEND_RESPONSES),
     400: documented(BadRequest, "필드가 틀렸거나 cursor가 만료·불일치", examples.RECOMMEND_BAD_REQUESTS),
@@ -310,9 +325,9 @@ def recommend(request: RecommendRequest = Body(openapi_examples=examples.RECOMME
         ranked: list[tuple[str, float]] = []
         if candidates:
             # 후보 순서(최신순)가 점수에 들어가지 않게 모두 같은 위치(SCORE_POSITION)에 보였다고 보고 점수를 낸다.
-            online = fetch_online(app.state.store, request.reader_id, candidates, datetime.now(timezone.utc),
-                                  positions=[SCORE_POSITION] * len(candidates))
-            scores = check_scores(app.state.model.predict(to_matrix(online)), len(candidates))
+            matrix = recommend_matrix(app.state.store, app.state.articles, request.reader_id, candidates,
+                                      datetime.now(timezone.utc))
+            scores = check_scores(app.state.model.predict(matrix), len(candidates))
             # 점수가 같으면 후보 순서(최신순)를 지킨다
             order = sorted(range(len(candidates)), key=lambda i: -scores[i])
             ranked = [(candidates[i], float(scores[i])) for i in order]

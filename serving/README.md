@@ -60,7 +60,7 @@ docker build -f serving/Dockerfile -t <registry>/inference-server:<커밋 SHA 7�
 ## GCS 읽기는 요청 밖에서
 
 요청은 메모리에 있는 후보 목록(`app.state.pool`)과 Feast store(`app.state.store`)만 쓰고 GCS를 부르지 않는다.
-GCS에서 다시 읽는 일은 `serving/refresh.py`의 백그라운드 작업 2개가 `asyncio.to_thread`로 이벤트 루프 밖 스레드에서 한다.
+GCS에서 다시 읽는 일은 `serving/refresh.py`의 백그라운드 작업 2개가 `asyncio.to_thread`로 이벤트 루프 밖 스레드에서 한다. 같은 파일의 세 번째 작업은 기사 피처 캐시를 채운다(아래 「기사 피처 캐시」).
 
 | 읽는 것 | 시작할 때 | 다시 읽기 | 반영까지 최대 | 실패하면 |
 |---|---|---|---|---|
@@ -77,7 +77,7 @@ GCS에서 다시 읽는 일은 `serving/refresh.py`의 백그라운드 작업 2�
 - 시작할 때도 registry를 읽은 뒤 요청을 받기 전에(`lifespan`의 `yield` 전) 같은 방법으로 Valkey 연결을 미리 연다. 실패하거나 `VALKEY_WARMUP_TIMEOUT_S`(5)초 안에 안 끝나도 서버는 뜬다(WARNING 로그). `feature_store.gcp.yaml`의 `connection_string`에 `socket_connect_timeout`이 없어, 패킷이 응답 없이 버려지면 OS TCP 연결 시간 초과(Linux 약 2분)까지 기다리기 때문이다. 그동안 `/healthz`도 응답하지 않아 liveness가 Pod를 다시 띄울 수 있다.
 - registry를 다시 읽은 새 store는 바꿔 끼우기 전에 `fetch_online`을 없는 독자·기사 1건으로 불러 Valkey 연결을 미리 연다(`warm_online`). Feast 0.68 `RedisOnlineStore`는 클라이언트를 처음 읽을 때 만들기 때문에, 안 하면 바꿔 끼운 뒤 첫 요청이 연결을 연다. 미리 열기에 실패해도 바꿔 끼운다(WARNING 로그).
 - 쓰던 store의 Valkey 연결은 닫지 않는다. 바꿔 끼우는 순간 쓰던 store로 처리 중인 요청이 있을 수 있고, Feast 0.68에는 동기 Redis 클라이언트를 닫는 API가 없다(`FeatureStore.close()` → `OnlineStore.close()`는 아무것도 하지 않는다). 쓰던 store가 수거되면 redis-py `Connection.__del__`이 닫는다.
-- 서버가 끝나면 작업 2개를 취소한다.
+- 서버가 끝나면 작업을 모두 취소한다.
 
 ### 다시 읽기가 오래 실패할 때 알아채기
 
@@ -88,7 +88,8 @@ GCS에서 다시 읽는 일은 `serving/refresh.py`의 백그라운드 작업 2�
 curl localhost:8080/v1/model
 # {"model_version": "...", "candidates_generated_at": "...",
 #  "refresh": {"candidates": {"last_success_at": "...", "age_s": 12.3, "consecutive_failures": 0, "interval_s": 300},
-#              "registry": {"last_success_at": "...", "age_s": 3600.2, "consecutive_failures": 120, "interval_s": 600}}}
+#              "registry": {"last_success_at": "...", "age_s": 3600.2, "consecutive_failures": 120, "interval_s": 600},
+#              "article_features": {"last_success_at": "...", "age_s": 41.0, "consecutive_failures": 0, "interval_s": 60}}}
 ```
 
 | 환경변수 | 기본값 | 정하는 것 |
@@ -96,6 +97,61 @@ curl localhost:8080/v1/model
 | `FEAST_REGISTRY_REFRESH_S` | 600 | Feast registry를 다시 읽는 간격(초) |
 | `REFRESH_RETRY_S` | 30 | 다시 읽기에 실패했을 때 다음 시도까지(초) |
 | `VALKEY_WARMUP_TIMEOUT_S` | 5 | 시작할 때 Valkey 연결을 미리 여는 데 기다리는 상한(초) |
+
+## 기사 피처 캐시
+
+`/v1/recommend`는 후보 기사의 온라인 피처(`article_profile`의 `a_emb`·`category`·`published_ts`)를 요청마다 읽지 않고 메모리(`app.state.articles`, `serving/features.py` `ArticleCache`)에서 꺼낸다. 기사 피처는 독자와 상관없고 매시 `feast_materialize` DAG만 바꾸기 때문이다.
+
+| 피처 | 요청에서 하는 일 |
+|---|---|
+| 기사: `a_emb`, `category`, `published_ts` | `ArticleCache.get()`으로 메모리에서 꺼낸다. 캐시에 없는 기사만 그 요청에서 Feast로 읽는다 |
+| 독자: `u_emb`, `hist_clicks`, `last_click_ts`, `hist_exposures` | Feast `get_online_features` 1행 |
+| 독자×기사: `already_opened`, `already_seen` | Feast `get_online_features` 후보 수만큼(정수 2개) |
+| 요청 시각: `article_age_h`, `hour`, `hours_since_last_click` | registry에 등록된 on-demand view `request_context`의 함수를 그대로 부른다(`context_transform`) |
+| `position` | `SCORE_POSITION`(1) |
+
+- 입력 행렬은 `serving/features.py` `cached_matrix()`가 만든다. 일반 9열은 학습과 같은 `serving/matrix.py` `head_matrix()`를 거친다(열 순서, `FILL_ZERO` 결측 0).
+- **학습–서빙 일관성**: `cached_matrix()`의 행렬은 Feast로 모두 읽는 경로 `to_matrix(fetch_online(...))`와 dtype·shape·값(NaN 위치 포함)이 같다. `tests/test_serving_feature_cache.py`가 실제 `definitions.py`를 등록한 store로 두 경로를 비교한다(독자 피처 있음·클릭 없음·프로필 없음·신규, 피처 없는 기사, 캐시에 없는 기사, 요청 시각·position). feature service `ctr_lgbm_v1`의 피처가 바뀌면 같은 테스트의 `test_cache_features_cover_the_feature_service`가 실패한다.
+- `/v1/rank`(내부 확인용)는 그대로 `fetch_online`으로 모두 읽는다. 배포 뒤 같은 독자·후보로 두 API의 점수를 비교할 수 있다.
+- 채우기: 시작할 때(`lifespan`의 `yield` 전) 후보 목록 전체를 한 번 읽고, 그 뒤 `ARTICLE_FEATURES_REFRESH_S`(60)초마다 백그라운드 작업이 채운다. 평소에는 캐시에 없는 기사와 임베딩이 없던 기사만 읽고, `ARTICLE_FEATURES_FULL_REFRESH_S`(3600)초마다 전부 다시 읽는다. 후보 목록에서 빠진 기사는 버린다. `ARTICLE_FEATURES_CHUNK`(200)건씩 읽고 묶음 사이에 `ARTICLE_FEATURES_PAUSE_S`(0.02)초 쉰다.
+- 캐시와 Valkey가 다를 수 있는 시간
+  - 후보 목록에 새로 들어온 기사: 없다. 캐시에 없으면 그 요청에서 Feast로 읽는다.
+  - 임베딩이 없던 기사가 materialize로 생긴 경우: 최대 `ARTICLE_FEATURES_REFRESH_S`(60)초. 그동안은 이전처럼 `a_emb` NaN으로 점수를 낸다.
+  - 이미 있는 기사 피처 값이 바뀐 경우: 최대 `ARTICLE_FEATURES_FULL_REFRESH_S`(3600)초. `transform/sql/build_feast_sources.sql`의 `article_profile`은 기사별 발행 시각·카테고리·임베딩이라 평소에는 바뀌지 않는다.
+- 시작할 때 캐시를 못 채우거나(`ARTICLE_FEATURES_WARMUP_TIMEOUT_S`(15)초 초과 포함) 채우기가 실패해도 서버는 뜨고 응답 값은 같다. 캐시에 없는 기사를 요청이 Feast로 읽어 느릴 뿐이다. 실패는 `/v1/model`의 `refresh.article_features`와 ERROR 로그로 보인다.
+- `FEATURE_CACHE=0`이면 캐시를 만들지 않고 이전처럼 요청마다 Feast로 모두 읽는다(문제가 생겼을 때 되돌리는 용도).
+- 메모리: 후보 5,000건(`CANDIDATE_MAX`) × 768 × 4바이트 ≈ 15MB. 바꿔 끼우는 동안 잠깐 2배다.
+
+| 환경변수 | 기본값 | 정하는 것 |
+|---|---|---|
+| `FEATURE_CACHE` | 1 | 0이면 기사 피처 캐시를 끈다 |
+| `ARTICLE_FEATURES_REFRESH_S` | 60 | 새 후보 기사·임베딩 없던 기사를 캐시에 채우는 간격(초) |
+| `ARTICLE_FEATURES_FULL_REFRESH_S` | 3600 | 캐시의 모든 기사를 다시 읽는 간격(초) |
+| `ARTICLE_FEATURES_CHUNK` | 200 | Feast에서 한 번에 읽는 기사 수 |
+| `ARTICLE_FEATURES_PAUSE_S` | 0.02 | 묶음 사이에 쉬는 시간(초) |
+| `ARTICLE_FEATURES_WARMUP_TIMEOUT_S` | 15 | 시작할 때 캐시 채우기를 기다리는 상한(초) |
+
+### 전체 GC 멈춤
+
+`lifespan`이 `yield` 직전에 `gc.collect()` 뒤 `gc.freeze()`를 부른다. 시작하며 만든 객체(라이브러리·registry·후보 목록·기사 피처 캐시)를 GC 검사 대상에서 뺀다. 안 빼면 2세대 GC가 돌 때마다 이 객체를 모두 훑어 그 요청이 멈춘다(로컬 측정: 126요청마다 한 번, 120~240ms). 시작할 때 있던 객체 중 나중에 순환 참조로만 남는 것(예: 처음 만든 `FeatureStore`)은 수거되지 않는다.
+
+### 로컬 측정
+
+로컬 Valkey 9 컨테이너에 `definitions.py`의 정의로 가짜 피처를 넣었다(기사 5,000건 중 3%는 피처 없음, 독자 50명 + 신규 독자 10명, 독자×기사 15,000행). `TestClient`로 `lifespan`을 띄우고 CPU 1개에 묶어(`taskset`, 운영 limit `cpu: 1`) `/v1/recommend`(후보 200건, `size` 20)를 순차로 불렀다. 모델은 1,545열로 학습한 LightGBM 100그루다.
+
+| 코드 | 횟수 | P50 | P95 | P99 | max |
+|---|---|---|---|---|---|
+| 이전(#99, `b298a8f`) | 200 | 80.1ms | 95.5ms | 178.0ms | 190.0ms |
+| `FEATURE_CACHE=0`(`gc.freeze`만) | 200 | 79.6ms | 93.5ms | 102.9ms | 105.1ms |
+| 기사 피처 캐시 + `gc.freeze` | 200 | 22.5ms | 28.2ms | 32.8ms | 35.5ms |
+| 이전(#99, `b298a8f`) | 1,000 | 94.6ms | 136.5ms | 212.2ms | 378.1ms |
+| `FEATURE_CACHE=0`(`gc.freeze`만) | 1,000 | 77.9ms | 92.3ms | 101.1ms | 151.5ms |
+| 기사 피처 캐시 + `gc.freeze` | 1,000 | 17.2ms | 20.6ms | 23.4ms | 31.3ms |
+| 캐시 + 1초마다 5,000건 전부 다시 읽기(`ARTICLE_FEATURES_REFRESH_S=1`, `ARTICLE_FEATURES_FULL_REFRESH_S=0`) | 1,000 | 21.9ms | 47.6ms | 54.0ms | 66.2ms |
+| 캐시 + 2초마다 registry store 바꿔 끼우기(`FEAST_REGISTRY_REFRESH_S=2`) | 2,000 | 18.0ms | 21.6ms | 31.1ms | 43.7ms |
+
+- 세 코드의 응답(독자 60명의 상위 20건 기사 ID·점수)은 서로 같았다.
+- 운영 Pod는 로컬보다 느리다. 12/10 운영 측정에서 후보가 1건에서 200건으로 늘 때 156ms가 더 들었고, 같은 운영 데이터를 로컬에서 돌리면 64ms였다(약 2.4배). 운영 값은 배포 뒤 bastion 순차 200회로 다시 잰다.
 
 ## API 명세
 
