@@ -104,12 +104,40 @@ def as_booster(loaded):
     return getattr(loaded, "booster_", loaded)
 
 
+def evaluate_legacy_champion(predictor, names: list[str], valid_df, y_valid) -> tuple[dict | None, dict]:
+    """옛 열(position) champion을 새 모델과 같은 valid 행으로 잰다. (비교 기준 지표, 참고 지표)를 돌려준다.
+
+    train_lgbm.py·train_xgb.py가 같이 쓴다. predictor는 predict(x)가 있는 객체다.
+    - 비교 기준(champion_valid_*): position=1로 채운 입력(serving/matrix.py LEGACY_FILL). /v1/recommend가 이 모델에
+      실제로 넣는 입력이다. 독자가 받는 순위는 이 입력의 점수로 정해지므로, alias를 옮길지 볼 때는 새 모델의
+      valid_auc를 이 값과 비교한다.
+    - 참고(champion_logged_position_valid_*): training set에 기록된 노출 자리를 넣은 입력. 옛 모델이 학습 때 받은
+      분포와 같지만 추론 때는 만들 수 없는 입력이다. 노출 자리는 클릭과 상관이 커서(위쪽 카드가 더 많이 눌린다)
+      이 값이 더 높게 나온다. 새 모델이 이 값보다 낮다고 champion을 유지하면, 추론에서 쓸 수 없는 정보로 얻은
+      점수와 비교해 새 모델을 떨어뜨리는 것이다. 그래서 차이를 보는 용도로만 남긴다.
+    names가 지금 열도 옛 열도 아니거나 valid_df가 없으면 재지 않는다((None, {})).
+    """
+    if valid_df is None:
+        return None, {}
+    try:
+        check_names(names)
+    except ValueError:
+        return None, {}
+    old = evaluate(predictor, to_matrix(valid_df, names), y_valid)
+    logged = {}
+    if "position" in valid_df:
+        measured = evaluate(predictor, to_matrix(valid_df, names, request_position=True), y_valid)
+        logged = {f"champion_logged_position_{k}": measured[k] for k in ("valid_auc", "valid_logloss") if k in measured}
+    return old, logged
+
+
 def log_mlflow(model, params: dict, metrics: dict, x_valid, y_valid, max_age_days: float,
                min_auc: float, max_auc_drop: float, real_data: bool = True, valid_df=None) -> bool:
-    """기록·등록하고 추론 서버가 새 모델을 읽어야 하면 True.
+    """기록·등록하고 champion을 새 모델로 옮겼으면 True.
 
     real_data가 False면(실제 로그로 만든 training set이 아니면) 등록만 하고 champion은 옮기지 않는다.
-    valid_df가 있으면 피처 열이 다른 옛 champion(position 열)도 그 모델의 열 순서로 같은 valid를 평가해 기록한다.
+    A/B 테스트(serving/ab.yaml)는 이 모델의 champion과 XGBoost(training/train_xgb.py)의 champion을 비교한다.
+    valid_df가 있으면 옛 열(position) champion도 같은 valid로 평가해 기록한다(compare_legacy_champion).
     """
     uri = os.environ.get("MLFLOW_TRACKING_URI")
     if not uri:
@@ -123,7 +151,7 @@ def log_mlflow(model, params: dict, metrics: dict, x_valid, y_valid, max_age_day
     mlflow.set_tracking_uri(uri)
     mlflow.set_experiment(os.environ.get("MLFLOW_EXPERIMENT", "pctr"))
     name, client = os.environ.get("MODEL_NAME", "pctr"), MlflowClient()
-    old, age_days, note, schema_changed = None, 0.0, "", False
+    old, age_days, note, schema_changed, legacy_metrics = None, 0.0, "", False, {}
     try:
         champion = client.get_model_version_by_alias(name, "champion")
     except MlflowException as exc:
@@ -139,19 +167,15 @@ def log_mlflow(model, params: dict, metrics: dict, x_valid, y_valid, max_age_day
             # 등록만 하고 champion은 옮기지 않는다. 새 서빙 이미지를 배포한 뒤 사람이 alias를 옮긴다.
             schema_changed = True
             note = f"champion v{champion.version}과 피처 열이 다르다. "
-            try:
-                check_names(names)
-            except ValueError:
-                names = None
-            if names is not None and valid_df is not None:
-                # 사람이 alias를 옮길 때 볼 수 있게, 옛 champion도 추론 때와 같은 입력으로 같은 valid를 잰다.
-                old = evaluate(loaded, to_matrix(valid_df, names), y_valid)
+            old, legacy_metrics = evaluate_legacy_champion(loaded, names, valid_df, y_valid)
         else:
             old = evaluate(loaded, x_valid, y_valid)
             age_days = (time.time() - champion.creation_timestamp / 1000) / 86400
     promote, reason = should_promote(metrics, old, age_days, max_age_days, min_auc, max_auc_drop)
     if schema_changed:
-        promote, reason = False, "새 서빙 이미지 배포 뒤 champion alias를 직접 옮긴다"
+        # 옛 열 champion을 쟀으면(old) 그 비교 결과를 사람이 alias를 옮길지 정할 때 보게 남긴다.
+        compared = f"(position=1 입력 비교: {reason})" if old else ""
+        promote, reason = False, "새 서빙 이미지 배포 뒤 champion alias를 직접 옮긴다" + compared
     reason = note + reason
     if not real_data:
         promote, reason = False, "training set에 simulated 열이 없다(실제 로그 학습이 아니다). " + reason
@@ -161,6 +185,8 @@ def log_mlflow(model, params: dict, metrics: dict, x_valid, y_valid, max_age_day
         mlflow.log_metrics(metrics)
         if old:
             mlflow.log_metrics({f"champion_{k}": v for k, v in old.items()})
+        if legacy_metrics:
+            mlflow.log_metrics(legacy_metrics)
         mlflow.set_tags({"promoted": promote, "promote_reason": reason})
         info = mlflow.lightgbm.log_model(model, name="model", registered_model_name=name)
     version = str(info.registered_model_version)

@@ -4,7 +4,8 @@
 입력:  data/exposures.parquet   entity_df (reader_id, article_id, event_timestamp=served 시각(기본) 또는 노출 시각,
                                 request_ts, position, label, split). prepare_sources.py --base 참고
        --ref 대조는 --base exposure로 만든 entity_df(40,763행)일 때만 모양이 맞는다.
-결과:  data/training_set.parquet  일반 9열 + u_emb(768 배열) + a_emb(768 배열) + label + split
+결과:  data/training_set.parquet  일반 9열(position 포함) + u_emb(768 배열) + a_emb(768 배열) + label + split
+       모델 입력은 이 중 position을 뺀 일반 8열이다(serving/matrix.py).
        --ref를 주면 기존 피처 행렬 X(40,763 x 1,545)와 열마다 비교해 결과를 출력한다.
 행 수 검사(entity_df 행 = 결과 행, row_id 고유)는 --ref와 상관없이 항상 한다.
 """
@@ -19,6 +20,8 @@ from feast import FeatureStore
 HERE = Path(__file__).parent
 DATA = HERE / "data"
 DIM = 768
+# Feast가 돌려주는 일반 열 전체(요청 값 position 포함). make_features.py 결과(--ref, 1,545열)와 대조하는 데 쓴다.
+# 모델 입력 열이 아니다. 모델 입력은 position을 뺀 serving/matrix.py HEAD(일반 8, 1,544열)다(11/29 멘토링).
 HEAD = ["position", "article_age_h", "category", "hour", "hist_clicks", "hist_exposures",
         "hours_since_last_click", "already_opened", "already_seen"]
 FILL_ZERO = ["hist_clicks", "hist_exposures", "already_opened", "already_seen"]

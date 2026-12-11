@@ -10,7 +10,8 @@ impression(clean.served) 1건 = 1행. label은 그 impression에 article_open이
   TRAIN_VALID_HOURS     마지막 몇 시간을 valid로 둘지 (기본 24)
   TRAIN_LABEL_WAIT_HOURS  클릭이 도착할 때까지 기다리는 시간. 이보다 최근 impression은 뺀다 (기본 3)
   CLEAN_BQ_DATASET      기본 clean
-  TRAIN_INCLUDE_SIMULATOR  가상 독자(model_version='simulator') 로그를 넣을지. 기본 false = 뺀다
+  TRAIN_INCLUDE_SIMULATOR  가상 독자(model_version='simulator') 로그를 넣을지. 기본 false = 뺀다.
+                        clean.excluded_readers 독자와 수집기 독자(actions source='simulator')는 이 값과 상관없이 뺀다
   DATA_VALID_FROM       이 시각 이후 impression만 쓴다(시험 로그 빼기). build_feast_sources와 같은 Variable.
                         비어 있으면 거르지 않는다. 예: 2026-11-26T14:00:00+09:00
   TRAINING_SET          출력 parquet (기본 features/feast/data/training_set.parquet)
@@ -27,7 +28,21 @@ ROOT = Path(__file__).resolve().parents[1]
 KST = timezone(timedelta(hours=9))
 NOT_ENOUGH_CLICKS = 99   # training/train_lgbm.py, dags/train_pctr.py와 같다
 
+# 독자 단위로 빼는 두 가지(#67 정책). 클릭 행뿐 아니라 그 독자의 노출·미클릭(label=0) 행도 같이 빠진다.
+#  - excluded_readers 표: 표시 없이 들어온 시험 독자(12/1 관심사 독자 100명, 12/1 부하 시험 독자 등).
+#    training/excluded_readers.py로 올린다. 피처(Feast)에는 계속 남는다.
+#  - 수집기 독자: actions에 source='simulator'가 있지만 served는 실제 /v1/recommend가 남긴 행
+#    (model_version이 'simulator'가 아님). train_include_simulator와 상관없이 항상 뺀다.
+#    simulator action이 학습 창 앞에만 있어도 빠지도록 action은 창 시작 전 날짜까지 모두 본다.
+#    action이 한 번도 없는 독자(노출만 받고 전송 실패)는 이 조건으로 못 잡는다. 그래서 수집기 독자는
+#    수집 전에 excluded_readers에 등록한다(training/README.md).
+# DML 가상 독자(ingest/simulate_readers.py)는 served model_version='simulator'라 기존처럼 @include_simulator가 정한다.
 QUERY = """
+WITH collector_readers AS (
+  SELECT DISTINCT reader_id FROM `{clean}.actions`
+  WHERE event_date <= @action_last_date AND source = 'simulator'
+    AND reader_id IS NOT NULL   -- NULL이 있으면 IN이 NULL을 내서 모든 행이 빠진다
+)
 SELECT s.impression_id, s.reader_id, s.article_id, s.served_at AS event_timestamp, s.position,
        IF(o.impression_id IS NULL, 0, 1) AS label,
        COALESCE(s.model_version, '') = 'simulator' AS simulated
@@ -40,6 +55,9 @@ LEFT JOIN (
 WHERE s.served_date BETWEEN @first_date AND @last_date
   AND s.served_at >= @start AND s.served_at < @stop
   AND (@include_simulator OR COALESCE(s.model_version, '') != 'simulator')
+  AND COALESCE(s.reader_id, '') NOT IN (SELECT reader_id FROM `{clean}.excluded_readers` WHERE reader_id IS NOT NULL)
+  AND NOT (COALESCE(s.model_version, '') != 'simulator'
+           AND COALESCE(s.reader_id, '') IN (SELECT reader_id FROM collector_readers))
 ORDER BY s.served_at, s.reader_id, s.position, s.impression_id
 """
 
@@ -78,16 +96,52 @@ def entity_frame(rows, valid_from: datetime):
     return df
 
 
+def query_rows(project: str, dataset: str, w: dict, include_simulator: bool):
+    """QUERY를 window(w)의 범위로 돌려 impression 행(label·simulated 포함)을 DataFrame으로 돌려준다.
+
+    training/freshness.py도 같은 label·제외 기준으로 평가 데이터를 만들려고 이 함수를 쓴다.
+    """
+    from google.cloud import bigquery
+
+    query = QUERY.format(clean=f"{project}.{dataset}")
+    types = {"start": "TIMESTAMP", "stop": "TIMESTAMP", "action_end": "TIMESTAMP",
+             "first_date": "DATE", "last_date": "DATE", "action_last_date": "DATE"}
+    config = bigquery.QueryJobConfig(
+        query_parameters=[bigquery.ScalarQueryParameter(k, t, w[k]) for k, t in types.items()]
+        + [bigquery.ScalarQueryParameter("include_simulator", "BOOL", include_simulator)])
+    return bigquery.Client(project=project).query(query, job_config=config).to_dataframe()
+
+
+def feast_module():
+    """features/feast/build_training_set.py. 이 파일과 이름이 같아 다른 모듈이 이 파일을 import했을 때
+    sys.modules에서 섞이지 않도록 다른 이름으로 읽는다."""
+    import importlib.util
+
+    if "feast_build_training_set" not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            "feast_build_training_set", ROOT / "features/feast/build_training_set.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules["feast_build_training_set"] = module
+    return sys.modules["feast_build_training_set"]
+
+
+def attach_features(entity):
+    """Feast offline(FEAST_FS_YAML)에서 served 시점 피처를 붙이고 행 수를 확인한다. row_id 순서로 돌려준다."""
+    from feast import FeatureStore
+
+    feast_set = feast_module()
+    repo = ROOT / "features/feast/feature_repo"
+    store = FeatureStore(repo_path=str(repo), fs_yaml_file=repo / os.environ.get("FEAST_FS_YAML", "feature_store.gcp.yaml"))
+    df = feast_set.historical(store, entity).sort_values("row_id").reset_index(drop=True)
+    feast_set.check_rows(entity, df)
+    return df
+
+
 def main() -> None:
     missing = [n for n in ("GCP_PROJECT_ID", "TRAIN_END") if not os.environ.get(n)]
     if missing:
         sys.exit(f"환경변수가 없다: {', '.join(missing)}")
-    from feast import FeatureStore
-    from google.cloud import bigquery
-
-    sys.path.insert(0, str(ROOT / "features/feast"))
-    import build_training_set as feast_set
-
     project = os.environ["GCP_PROJECT_ID"]
     sys.path.insert(0, str(ROOT / "transform"))
     from build_feast_sources import valid_from as parse_valid_from   # Feast 원천 표와 같은 해석
@@ -102,13 +156,7 @@ def main() -> None:
               "학습하지 않는다.")
         sys.exit(NOT_ENOUGH_CLICKS)
     include = os.environ.get("TRAIN_INCLUDE_SIMULATOR", "false").strip().lower() == "true"
-    query = QUERY.format(clean=f"{project}.{os.environ.get('CLEAN_BQ_DATASET', 'clean')}")
-    types = {"start": "TIMESTAMP", "stop": "TIMESTAMP", "action_end": "TIMESTAMP",
-             "first_date": "DATE", "last_date": "DATE", "action_last_date": "DATE"}
-    config = bigquery.QueryJobConfig(
-        query_parameters=[bigquery.ScalarQueryParameter(k, t, w[k]) for k, t in types.items()]
-        + [bigquery.ScalarQueryParameter("include_simulator", "BOOL", include)])
-    rows = bigquery.Client(project=project).query(query, job_config=config).to_dataframe()
+    rows = query_rows(project, os.environ.get("CLEAN_BQ_DATASET", "clean"), w, include)
     entity = entity_frame(rows, w["valid_from"])
     print(f"가상 독자 포함={include}, 가상 독자 {int(entity['simulated'].sum()):,}행")
     print(f"impression {len(entity):,}행, 클릭 {int(entity['label'].sum()):,}, "
@@ -117,10 +165,7 @@ def main() -> None:
         print("impression이나 클릭이 부족하다. 학습하지 않는다.")
         sys.exit(NOT_ENOUGH_CLICKS)
 
-    repo = ROOT / "features/feast/feature_repo"
-    store = FeatureStore(repo_path=str(repo), fs_yaml_file=repo / os.environ.get("FEAST_FS_YAML", "feature_store.gcp.yaml"))
-    df = feast_set.historical(store, entity).sort_values("row_id").reset_index(drop=True)
-    feast_set.check_rows(entity, df)
+    df = attach_features(entity)
     out = Path(os.environ.get("TRAINING_SET", ROOT / "features/feast/data/training_set.parquet"))
     out.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(out, index=False)

@@ -13,7 +13,9 @@ MODEL_PATH=models/lgbm.txt \
 uv run --frozen --extra serving uvicorn serving.app:app --host 0.0.0.0 --port 8080
 ```
 
-GCP(Valkey online store + MLflow 모델):
+로컬에서도 `CANDIDATES_PATH`로 후보 목록 파일을 주지 않으면 `/readyz`가 503이다(후보 목록을 처음 읽을 때까지 준비 전).
+
+GCP(Valkey online store + MLflow 모델, arm마다 `serving/ab.yaml`의 모델):
 
 ```bash
 FEAST_FS_YAML=feature_store.gcp.yaml \
@@ -45,7 +47,7 @@ docker build -f serving/Dockerfile -t <registry>/inference-server:<커밋 SHA 7�
 ## 추천 후보 목록
 
 `POST /v1/recommend`의 후보는 매시 `feast_materialize` DAG의 `export_candidates`가 쓰는 `candidates.json`이다(최근 7일 기사, 최신순).
-추천 서버는 이 파일을 5분마다 다시 읽는다. 위치는 `CANDIDATES_PATH`로 정하고, 없으면 `FEAST_REGISTRY_PATH`와 같은 폴더의
+추천 서버는 이 파일을 5분마다 요청 밖에서 다시 읽는다(아래 「GCS 읽기는 요청 밖에서」). 위치는 `CANDIDATES_PATH`로 정하고, 없으면 `FEAST_REGISTRY_PATH`와 같은 폴더의
 `candidates.json`을 읽는다. 정렬한 목록은 `VALKEY_HOST`의 `rec:list:*` 키에 30분 둔다(`VALKEY_HOST`가 없으면 메모리).
 
 | 환경변수 | 기본값 | 정하는 것 |
@@ -55,6 +57,46 @@ docker build -f serving/Dockerfile -t <registry>/inference-server:<커밋 SHA 7�
 | `CANDIDATES_REFRESH_S` | 300 | 후보 목록을 다시 읽는 간격(초) |
 | `RANKED_LIST_TTL_S` | 1800 | 커서가 유효한 시간(초) |
 
+## GCS 읽기는 요청 밖에서
+
+요청은 메모리에 있는 후보 목록(`app.state.pool`)과 Feast store(`app.state.store`)만 쓰고 GCS를 부르지 않는다.
+GCS에서 다시 읽는 일은 `serving/refresh.py`의 백그라운드 작업 2개가 `asyncio.to_thread`로 이벤트 루프 밖 스레드에서 한다.
+
+| 읽는 것 | 시작할 때 | 다시 읽기 | 반영까지 최대 | 실패하면 |
+|---|---|---|---|---|
+| 후보 목록 `candidates.json` | `lifespan`에서 한 번 | `CANDIDATES_REFRESH_S`(300)초마다 `CandidatePool.load()` | 300초 | 이전 목록을 쓰고 `REFRESH_RETRY_S`(30)초 뒤 다시 읽는다 |
+| Feast registry `registry.pb` | `lifespan`에서 한 번 | `FEAST_REGISTRY_REFRESH_S`(600)초마다 새 `FeatureStore`를 만들어 registry를 읽은 뒤 `app.state.store`를 바꿔 끼운다 | 600초 | 쓰던 store를 그대로 두고 `REFRESH_RETRY_S`초 뒤 다시 읽는다 |
+
+- 후보 목록을 시작할 때 못 읽어도 서버는 뜬다. 처음 읽을 때까지 `/readyz`가 503이라 쿠버네티스가 이 Pod로 트래픽을 보내지 않는다. `REFRESH_RETRY_S`초마다 다시 읽고, 읽으면 `/readyz`가 200이 된다. 롤링 배포(`replicas: 1`, `maxSurge`·`maxUnavailable` 25%라 Pod 수로는 1·0)에서는 그동안 이전 Pod가 계속 받는다.
+- 배포가 아닌 재시작(OOM, 노드 교체)이면 이전 Pod가 없다. 후보 목록을 읽을 때까지 Service에 ready 엔드포인트가 없어 WAS는 503 대신 연결 실패를 받는다. WAS는 둘을 같은 fallback으로 처리한다(`/v1/recommend` 설명의 오류 표).
+- 한 번 읽은 뒤의 다시 읽기 실패는 `/readyz`를 바꾸지 않는다. 이전 목록으로 계속 추천한다.
+- registry를 시작할 때 못 읽으면 프로세스가 끝나고 쿠버네티스가 다시 띄운다.
+- `serving/app.py` `load_store()`는 서빙 store만 registry `cache_ttl_seconds`를 0(만료 없음)으로 바꾼다. Feast 0.68 기본값 600초면 만료된 뒤 첫 요청이 그 안에서 registry를 다시 받는다. `feature_store.gcp.yaml`은 Airflow materialize·학습도 쓰므로 고치지 않는다.
+- Feast 0.68 파일 registry(`feast.infra.registry.registry.Registry`)는 `cache_mode: thread`를 줘도 백그라운드 갱신을 하지 않는다. 쓰던 store의 `refresh_registry()`는 registry 잠금을 잡은 채 GCS를 읽어 그동안 요청이 기다린다. 그래서 새 store로 바꿔 끼운다.
+- `serving/features.py` `fetch_online()`은 `get_feature_service(SERVICE, allow_cache=True)`로 부른다. Feast 기본값 `allow_cache=False`는 부를 때마다 registry를 GCS에서 새로 받는다(bucket 조회·존재 확인·다운로드 3번).
+- 시작할 때도 registry를 읽은 뒤 요청을 받기 전에(`lifespan`의 `yield` 전) 같은 방법으로 Valkey 연결을 미리 연다. 실패하거나 `VALKEY_WARMUP_TIMEOUT_S`(5)초 안에 안 끝나도 서버는 뜬다(WARNING 로그). `feature_store.gcp.yaml`의 `connection_string`에 `socket_connect_timeout`이 없어, 패킷이 응답 없이 버려지면 OS TCP 연결 시간 초과(Linux 약 2분)까지 기다리기 때문이다. 그동안 `/healthz`도 응답하지 않아 liveness가 Pod를 다시 띄울 수 있다.
+- registry를 다시 읽은 새 store는 바꿔 끼우기 전에 `fetch_online`을 없는 독자·기사 1건으로 불러 Valkey 연결을 미리 연다(`warm_online`). Feast 0.68 `RedisOnlineStore`는 클라이언트를 처음 읽을 때 만들기 때문에, 안 하면 바꿔 끼운 뒤 첫 요청이 연결을 연다. 미리 열기에 실패해도 바꿔 끼운다(WARNING 로그).
+- 쓰던 store의 Valkey 연결은 닫지 않는다. 바꿔 끼우는 순간 쓰던 store로 처리 중인 요청이 있을 수 있고, Feast 0.68에는 동기 Redis 클라이언트를 닫는 API가 없다(`FeatureStore.close()` → `OnlineStore.close()`는 아무것도 하지 않는다). 쓰던 store가 수거되면 redis-py `Connection.__del__`이 닫는다.
+- 서버가 끝나면 작업 2개를 취소한다.
+
+### 다시 읽기가 오래 실패할 때 알아채기
+
+- 실패할 때마다 ERROR 로그를 남긴다. 메시지에 연속 실패 수와 마지막 성공 뒤 지난 초가 들어간다(예: `Feast registry 다시 읽기 실패(연속 120번, 마지막 성공 3600.2초 전)`). 같은 값이 `extra`의 `refresh_job`·`consecutive_failures`·`last_success_age_s`에도 있어 JSON 로그(#89)에서는 field가 된다.
+- `GET /v1/model`의 `refresh`에 작업별 `last_success_at`·`age_s`·`consecutive_failures`·`interval_s`가 있다. `age_s`가 `interval_s`보다 훨씬 크면 오래된 후보 목록·registry를 쓰고 있다. `candidates_generated_at`은 DAG가 후보 목록을 만든 시각이다.
+
+```bash
+curl localhost:8080/v1/model
+# {"ab_enabled": true, "model_versions": {"control": "...", "treatment": "..."}, ..., "candidates_generated_at": "...",
+#  "refresh": {"candidates": {"last_success_at": "...", "age_s": 12.3, "consecutive_failures": 0, "interval_s": 300},
+#              "registry": {"last_success_at": "...", "age_s": 3600.2, "consecutive_failures": 120, "interval_s": 600}}}
+```
+
+| 환경변수 | 기본값 | 정하는 것 |
+|---|---|---|
+| `FEAST_REGISTRY_REFRESH_S` | 600 | Feast registry를 다시 읽는 간격(초) |
+| `REFRESH_RETRY_S` | 30 | 다시 읽기에 실패했을 때 다음 시도까지(초) |
+| `VALKEY_WARMUP_TIMEOUT_S` | 5 | 시작할 때 Valkey 연결을 미리 여는 데 기다리는 상한(초) |
+
 ## API 명세
 
 `serving/openapi.json`(OpenAPI 3.1)이 명세다. 서버를 띄우면 `/docs`(화면)와 `/openapi.json`에서도 본다. 코드를 바꾸면 다시 만든다.
@@ -63,12 +105,58 @@ docker build -f serving/Dockerfile -t <registry>/inference-server:<커밋 SHA 7�
 uv run --frozen --extra serving python -c "import json; from serving.app import app; print(json.dumps(app.openapi(), ensure_ascii=False, indent=2))" > serving/openapi.json
 ```
 
+## A/B 테스트
+
+`serving/ab.yaml`이 arm(이름, MLflow 등록 모델, alias, 비율)을 정한다. 지금은 `control`(`pctr@champion`, LightGBM) 50 / `treatment`(`pctr_xgb@champion`, XGBoost) 50이다. 실험 이름은 `pctr-ab-002`다.
+
+- 12/8 멘토링: 같은 LightGBM의 학습 날짜만 다른 champion·challenger(`pctr-ab-001`)는 A/B로 보기 어렵다. 그래서 같은 training set·피처로 학습한 다른 모델(XGBoost)과 비교한다. 매일 재학습·champion 교체는 모델마다 그대로 한다(`training/README.md`).
+- 독자는 `sha256(salt:reader_id) % 100` 버킷으로 arm에 고정된다. 같은 독자는 서버가 여러 대여도, 재시작해도 같은 arm이다.
+- arm 모델은 `models:/{model}@{alias}`로 읽는다(`models:/pctr@champion`, `models:/pctr_xgb@champion`). `serving/model.py`가 MLmodel의 flavor(lightgbm·xgboost)를 보고 읽는다. 두 모델 모두 `predict`가 보정된 확률을 낸다.
+- 첫 arm URI는 Deployment env `MODEL_URI`(`models:/pctr@champion`)와 같아야 한다. 다르면 롤백으로 본다(아래).
+- 첫 arm(control) 모델을 못 읽으면 서버는 뜨지 않는다. MLflow 장애도 시작을 멈춘다(쿠버네티스가 다시 띄운다).
+- 다른 arm은 등록 모델·alias가 MLflow에 없거나, 다시 띄워도 못 읽는 모델(피처 열이 지금 열도 옛 열(`position`)도 아님, 이미지에 xgboost가 없음, xgboost가 모델 파일을 못 읽음)이면 첫 arm 모델로 점수를 내고 **실험 전체를 끈다**(경고 로그). 첫 배포처럼 `pctr_xgb@champion`이 아직 없을 때가 이 경우다. treatment 모델 하나 때문에 추론 서버가 뜨지 못하는 일은 없다.
+- 이 상태는 `train_pctr`가 감지하지 않는다. `restart_inference_server`는 MLflow 버전과 Deployment annotation만 비교하므로, 버전이 같으면 실험이 꺼져 있어도 재시작하지 않는다(재시작해도 같은 모델을 다시 못 읽는다). `/v1/model`의 `ab_enabled`·`fallback_arms`와 시작 경고 로그로 본다.
+- 다른 URI의 arm이 같은 버전을 읽으면(예: 같은 등록 모델의 두 alias를 arm별로 조회하는 사이에 `train_lgbm`이 alias를 옮김) 두 arm 점수가 같으므로 실험 전체를 끈다(`fallback_arms`, 경고 로그). 지금 설정(`pctr`·`pctr_xgb`)은 등록 모델이 달라 `model_version`이 겹치지 않는다.
+- 실험을 끈 동안 응답 `ab_arm`과 저장 목록의 arm은 모두 null이다. 두 arm이 같은 모델이라 arm별 집계에 넣으면 차이가 희석되기 때문이다. 대체한 arm만 null로 두면 남은 arm과 비교할 대상이 없어서 전체를 끈다.
+- 상태는 `/v1/model`의 `ab_enabled`, `disabled_reason`, `fallback_arms`, `arm_models`(arm별 설정 URI), `model_versions`(실제로 읽은 버전)로 본다. `pctr_xgb@champion`이 생기면 `train_pctr`가 추론 서버를 재시작하고, 재시작 뒤 실험이 켜진다.
+- 응답 `ab_arm`은 독자의 arm, `model_version`은 실제로 점수를 낸 모델이다(`pctr@8`, `pctr_xgb@1`). 모델별 CTR은 반환 기록의 `model_version`으로 집계한다.
+- 다음 페이지(`cursor`)는 첫 조회 때의 arm·모델을 그대로 쓴다. A/B 배포 전에 저장한 목록(30분 보관)의 다음 페이지는 `ab_arm`이 null(실험 미참여)이다. arm별 집계에서 null은 뺀다.
+- 비율을 환경 변수로 두지 않는다. 부하 시험이든 운영이든 같은 비율로 나뉘게 하려는 것이다(12/5 멘토링). 비율을 바꾸면 이미지를 다시 배포한다.
+- `salt`를 바꾸면 독자가 다시 섞인다. 새 실험을 시작할 때만 `experiment`와 같이 바꾼다. arm의 모델을 바꾸면 새 실험이다.
+- `MODEL_URI` 없이 GCS·로컬 파일 모델로 띄우면 모든 arm이 그 모델 하나를 쓴다(GCS·로컬 파일은 LightGBM만 읽는다).
+- arm의 `model`·`alias`를 바꾸면 `dags/train_pctr.py`의 `SERVING_ARMS`도 같이 바꾼다. `train_pctr`는 두 arm 모델 중 하나라도 champion이 바뀌면 추론 서버를 재시작한다.
+
+### 롤백
+
+- 특정 버전으로 되돌리기: Deployment env를 `MODEL_URI=models:/pctr/5`(버전 고정)로 바꾼다. Pod template이 바뀌므로 쿠버네티스가 롤링 재시작한다.
+- `MODEL_URI`가 `models:/pctr@champion`(첫 arm alias)이 아니면 서버는 그 모델 하나로 점수를 내고 실험을 끈다(시작 때 경고 로그).
+- 실험을 끈 동안 응답 `ab_arm`과 저장 목록의 arm은 모두 null(실험 미참여)이다. 그래서 롤백 구간 노출은 arm별 집계에서 빠진다.
+- 확인: `/v1/model`이 `"ab_enabled": false`, `"pinned_model_uri": "models:/pctr/5"`를 돌려준다. 반환 기록에는 그 구간의 `model_version`이 `models:/pctr/5`로 남는다(`ab_arm`을 저장하면 null).
+- 롤백 중에도 `train_pctr`는 alias가 바뀌면 추론 서버를 재시작한다. env는 바꾸지 않으므로 서버는 계속 고정 버전을 읽는다.
+- 롤백 해제: 사람이 Deployment env를 `MODEL_URI=models:/pctr@champion`으로 되돌린다(DAG는 env를 바꾸지 않는다). env가 바뀌면 쿠버네티스가 롤링 재시작한다. 그 전에 MLflow에서 `pctr@champion`·`pctr_xgb@champion`이 내보낼 버전을 가리키는지 확인한다.
+- 해제 확인: `/v1/model`이 `"ab_enabled": true`이고 arm별 `model_versions`가 두 champion 버전인지 본다.
+- XGBoost arm만 문제면 MLflow에서 `pctr_xgb`의 `champion` alias를 이전 버전으로 옮긴다(또는 지운다. 지우면 실험이 꺼지고 모두 LightGBM으로 점수를 낸다. 다음 학습이 새 모델을 다시 champion으로 올릴 수 있으니 오래 끌 때는 `MODEL_URI` 고정을 쓴다). 다음 `train_pctr` 실행이 재시작한다.
+- 모델만 바꾸고 A/B는 유지하려면 env 대신 MLflow에서 그 등록 모델의 `champion` alias를 그 버전으로 옮긴다. 다음 `train_pctr` 실행이 재시작한다(바로 내보내려면 `kubectl rollout restart`).
+
+### 배포(롤링 재시작) 중 실험
+
+롤링 재시작 동안에는 옛 Pod와 새 Pod가 같이 응답한다(`replicas: 1`이어도 기본 `maxSurge`로 새 Pod가 먼저 뜬다). 독자의 arm은 해시라 바뀌지 않지만, 옛 Pod와 새 Pod는 같은 arm에 다른 모델 버전을 쓸 수 있다.
+
+- 매일 `train_pctr` 재시작(자동): 실험을 끄지 않는다. 반환 기록은 행마다 `(ab_arm, model_version)`이 남으므로, arm별 집계는 두 값으로 묶고 그 arm이 그날 쓰는 버전이 아닌 행을 뺀다. 섞이는 구간은 `restart_inference_server` 시작부터 `rollout_done`까지다.
+- 사람이 이미지나 env를 바꿔 배포할 때 실험을 잠시 끄는 절차:
+  1. `/v1/model`에서 지금 control arm 버전(N)을 확인한다.
+  2. 새 이미지와 함께 Deployment env를 `MODEL_URI=models:/pctr/N`(버전 고정)으로 바꿔 배포한다. 새 Pod는 실험을 끄고(`ab_arm` null) 옛 Pod는 끝날 때까지 기존 arm·버전으로 응답한다. 그래서 한 arm에 두 버전이 섞이지 않는다.
+  3. 롤아웃이 끝나면 `/v1/model`이 `"ab_enabled": false`인지 본다.
+  4. 새 이미지가 정상이면 env를 `MODEL_URI=models:/pctr@champion`으로 되돌린다. 이때 옛 Pod는 null이고 새 Pod는 같은 alias 해석으로 arm을 나누므로, 역시 한 arm에 두 버전이 섞이지 않는다. 롤아웃 도중에 alias가 옮겨지면 이 보장이 깨지므로 `train_pctr` 실행 시간을 피해서 한다.
+  5. `/v1/model`이 `"ab_enabled": true`이고 arm별 `model_versions`가 champion·challenger 버전인지 본다.
+- Deployment env는 infra 레포가 관리하므로 2·4번은 infra 담당과 같이 한다.
+
 ## 확인
 
 ```bash
 curl localhost:8080/healthz
 curl localhost:8080/readyz
-curl localhost:8080/v1/model
+curl localhost:8080/v1/model   # arm별 모델 버전과 비율
 curl -X POST localhost:8080/v1/recommend -H 'content-type: application/json' -d '{
   "reader_id": "<reader_id>", "category": "사회", "size": 20
 }'
@@ -85,10 +173,12 @@ curl -X POST localhost:8080/v1/rank -H 'content-type: application/json' -d '{
 ## 설계 메모
 
 - 모델 입력은 일반 8 + `u_emb` 768 + `a_emb` 768 = 1,544열이다. `position`(노출 자리)은 추론 때 알 수 없어 학습과 분포가 달라지므로 피처에서 뺐다(11/29 멘토링).
-- 옛 모델(pctr v1~v4, 1,545열)도 읽는다. `serving/matrix.py`의 `LEGACY_FILL`이 `position` 열을 추론 때 넣던 값 1로 채운다. 모델의 feature 이름·순서가 지금 열이나 옛 열과 다르면 시작할 때 멈춘다.
+- 옛 열 모델(`position`을 넣어 학습한 `pctr`·`pctr_xgb` 버전, 1,545열)도 읽는다. `/v1/recommend`는 `serving/matrix.py`의 `LEGACY_FILL`로 `position` 열을 이전과 같은 값 1로 채운다. `/v1/rank`는 이전처럼 요청 후보 순번(1부터)을 넣는다. 그래서 같은 옛 모델이면 추론 서버 이미지만 바꿔도 두 API의 점수·순위가 그대로다. 지금 열 모델은 두 API 모두 `position`을 쓰지 않는다.
+- A/B arm마다 모델 열이 달라도 된다(한 arm은 옛 열, 다른 arm은 지금 열). arm 모델의 열로 행렬을 만든다. `/v1/model`의 `legacy_position_arms`가 옛 열 모델을 쓰는 arm이다.
+- 모델의 feature 이름·순서가 지금 열도 옛 열(`position` + 지금 열)도 아니면 control은 시작할 때 멈추고, treatment는 실험을 끈다.
 - 독자 피처가 전부 없으면 `READER_FEATURES_NOT_FOUND`, 기사 임베딩이 없으면 `ARTICLE_FEATURES_NOT_FOUND`로 `defaulted`에 넣는다.
 - `news-[0-9a-f]{32}` 형식이 아닌 후보는 `UNKNOWN_ARTICLE`로 `unscored`에 넣는다. 실제 기사 ID 형식이 바뀌면 `ARTICLE_ID` 정규식을 고친다.
 - `features_as_of`는 온라인 store의 피처 기준 시각을 읽을 수 있게 되면 바꾼다. 지금은 `request_time`으로 둔다.
 - `context.device`는 현재 피처에 없어서 받기만 하고 쓰지 않는다. `/v1/recommend`에는 없다.
 - OpenAPI에는 WAS가 부르는 `/v1/recommend`만 나온다. `/healthz`·`/readyz`·`/v1/model`·`/v1/rank`는 운영·확인용이라 숨겼다.
-- 시작할 때 모델이나 Feast 정의를 못 읽으면 프로세스가 끝난다. 쿠버네티스가 다시 띄우므로 MLflow·GCS가 잠깐 안 돼도 손으로 Pod를 지우지 않아도 된다.
+- 시작할 때 모델이나 Feast 정의(registry)를 못 읽으면 프로세스가 끝난다. 쿠버네티스가 다시 띄우므로 MLflow·GCS가 잠깐 안 돼도 손으로 Pod를 지우지 않아도 된다.

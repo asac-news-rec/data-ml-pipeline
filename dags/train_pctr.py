@@ -1,12 +1,22 @@
-"""[파이프라인 구간: 학습 → 서빙] 매일 PCTR 모델을 학습하고, champion이 바뀌면 추론 서버를 롤링 재시작하는 DAG.
+"""[파이프라인 구간: 학습 → 서빙] 매일 PCTR 모델 두 개(A/B arm)를 학습하고, champion이 바뀌면 추론 서버를 롤링 재시작하는 DAG.
 
-train_pctr Pod 하나가 training set을 만들고 바로 학습한다(파일을 같은 Pod 안에서만 주고받는다).
-종료 코드 98(champion 유지)·99(클릭 부족)는 skipped가 된다.
+train_pctr(LightGBM, pctr)와 train_pctr_xgb(XGBoost, pctr_xgb) Pod가 차례로 돈다. Pod마다 training set을 만들고
+바로 학습한다(파일을 같은 Pod 안에서만 주고받는다). 두 Pod는 같은 TRAIN_END로 같은 구간의 training set을 만든다.
+그래서 training set 쿼리(BigQuery·Feast offline)가 하루 두 번 돈다. 12/9 실행 구간 기준 한 번에 약 0.21GB를 읽는다
+(entity 쿼리 dry run 59.6MB + Feast 원천 표 4개 전체 146MB 상한). 두 번째는 하루 약 0.21GB, 한 달 약 6GB 더 읽는다.
+GCS에 한 번만 쓰고 같이 읽는 방식은 쓰기 권한·정리 규칙이 새로 필요해 행 수가 늘면 바꾼다.
+한 Pod에 둘을 넣지 않은 것은 재시도(retries) 때 이미 등록한 LightGBM을 다시 학습·등록하지 않게 하려는 것이다.
+동시에 띄우지 않은 것은 worker 노드(e2-standard-2, 8GB)에 requests 3Gi Pod 두 개가 같이 뜨지 않을 수 있어서다.
+train_pctr_xgb는 train_pctr가 끝나거나 skip돼도 돈다(trigger_rule=none_failed). train_pctr가 실패하면 돌지 않는다.
+종료 코드 96(학습 이미지에 train_xgb.py 없음)·98(champion 유지)·99(클릭 부족)는 skipped가 된다.
+96은 DAG를 학습 이미지보다 먼저 배포한 날(train_work_image에 training/train_xgb.py가 아직 없다)을 위한 임시 가드다.
+train_pctr_xgb에만 있고, training set을 만들기 전에 확인하고 건너뛴다. 새 이미지로 바뀐 것을 확인하면 지운다. 그날 train_result는 skipped, DAG run은 success다.
 restart_inference_server는 학습 결과와 상관없이(trigger_rule=all_done) 매번 돈다.
 학습이 실패하면 train_result가 upstream_failed가 되어 DAG run은 실패로 남는다.
-MLflow pctr@champion 버전과 추론 서버 Deployment의 annotation(news-rec/champion-version)이 다를 때만 재시작한다.
+A/B arm마다 읽는 모델(SERVING_ARMS, serving/ab.yaml과 같다)의 MLflow 버전과 추론 서버 Deployment의
+annotation(news-rec/champion-version, 값은 "pctr 버전" 또는 "pctr 버전,pctr_xgb 버전")이 다를 때만 재시작한다.
 그래서 alias를 옮긴 직후 Pod가 죽거나 재시작이 실패해도, 다음 실행(재시도·다음 날)이 다시 맞춘다.
-추론 서버는 시작할 때만 models:/pctr@champion을 읽으므로 재시작해야 새 모델이 나간다.
+추론 서버는 시작할 때만 models:/pctr@champion·pctr_xgb@champion을 읽으므로 재시작해야 새 모델이 나간다.
 새 Pod가 준비되지 않으면 쿠버네티스가 이전 Pod를 남겨 두고, 이 DAG는 실패한다.
 
 Airflow Variables:
@@ -39,7 +49,13 @@ SERVICE_ACCOUNT = os.environ.get("FEAST_WORK_SERVICE_ACCOUNT", "airflow-task")
 REQUIRED_VARS = ["train_work_image", "gcp_project_id", "feast_registry_path",
                  "feast_bq_temp_dataset", "mlflow_tracking_uri"]
 ROLLOUT_TIMEOUT_S = 600
+# 이름은 A/B 전과 같게 둔다(이미 붙은 annotation과 비교하려고). 값은 SERVING_ARMS 순서의 버전을 쉼표로 이은 것이다.
 VERSION_ANNOTATION = "news-rec/champion-version"
+# 추론 서버가 A/B arm마다 읽는 (등록 모델, alias). serving/ab.yaml arms 순서·값과 같아야 한다(tests/test_train_pctr_dag.py가 확인).
+SERVING_ARMS = (("pctr", "champion"), ("pctr_xgb", "champion"))
+# 학습 Pod 종료 코드. 98·99는 training/train_lgbm.py·train_xgb.py와 같다. 96은 아래 train_pod 명령이 낸다.
+# 97은 쓰지 않는다. #91(training/data_quality.py)이 97을 데이터 품질 실패(재시도 없이 failed)로 쓴다.
+SCRIPT_MISSING, NOT_PROMOTED, NOT_ENOUGH_CLICKS = 96, 98, 99
 
 
 def check_config(**context) -> None:
@@ -58,16 +74,17 @@ def rollout_done(deployment) -> bool:
             and (status.available_replicas or 0) == want)
 
 
-def champion_version(tracking_uri: str, model_name: str = "pctr") -> str | None:
-    """MLflow REST로 champion 버전을 읽는다. alias가 없으면 None. Airflow 이미지에 mlflow 패키지가 없어도 된다."""
-    query = urllib.parse.urlencode({"name": model_name, "alias": "champion"})
+def alias_version(tracking_uri: str, alias: str = "champion", model_name: str = "pctr") -> str | None:
+    """MLflow REST로 등록 모델 alias의 버전을 읽는다. 등록 모델이나 alias가 없으면 None.
+    Airflow 이미지에 mlflow 패키지가 없어도 된다."""
+    query = urllib.parse.urlencode({"name": model_name, "alias": alias})
     url = f"{tracking_uri.rstrip('/')}/api/2.0/mlflow/registered-models/alias?{query}"
     try:
         with urllib.request.urlopen(url, timeout=30) as response:
             return str(json.load(response)["model_version"]["version"])
     except urllib.error.HTTPError as exc:
         # 등록 모델이 없으면 404 RESOURCE_DOES_NOT_EXIST, 모델은 있는데 alias만 없으면 400 INVALID_PARAMETER_VALUE.
-        # training/train_lgbm.py의 log_mlflow와 같은 기준으로 둘 다 "champion 없음"으로 본다. 나머지는 장애다.
+        # training/train_lgbm.py의 log_mlflow와 같은 기준으로 둘 다 "alias 없음"으로 본다. 나머지는 장애다.
         try:
             code = json.loads(exc.read() or b"{}").get("error_code")
         except ValueError:
@@ -83,36 +100,118 @@ def uses_model_uri(deployment) -> bool:
                for container in deployment.spec.template.spec.containers for env in (container.env or []))
 
 
+def serving_versions(tracking_uri: str) -> str | None:
+    """추론 서버가 읽어야 할 버전들. "8"(treatment 모델 없음) 또는 "8,3"(pctr,pctr_xgb). 첫 arm 모델이 없으면 None.
+
+    추론 서버는 A/B arm마다 SERVING_ARMS 모델을 시작할 때 읽는다(serving/ab.yaml).
+    하나라도 바뀌면 재시작해야 한다. 첫 arm 뒤의 모델이 없으면 그 뒤는 비운다(예전 annotation "6"과 같은 값).
+    """
+    versions = [alias_version(tracking_uri, alias, model) for model, alias in SERVING_ARMS]
+    if versions[0] is None:
+        return None
+    return ",".join(v if v is not None else "" for v in versions).rstrip(",")
+
+
+def describe(versions: str | None) -> str:
+    """annotation 값 "8,3" → "pctr v8, pctr_xgb v3". 로그용."""
+    if not versions:
+        return "버전 표시 없음"
+    parts = versions.split(",")
+    return ", ".join(f"{model} " + (f"v{parts[i]}" if i < len(parts) and parts[i] else "없음")
+                     for i, (model, _) in enumerate(SERVING_ARMS))
+
+
 def restart_inference_server(**context) -> None:
-    """champion 버전과 추론 서버 annotation이 다를 때만 재시작하고, 새 Pod가 준비될 때까지 기다린다."""
+    """A/B arm 모델 버전과 추론 서버 annotation이 다를 때만 재시작하고, 새 Pod가 준비될 때까지 기다린다."""
     from kubernetes import client, config
 
-    version = champion_version(Variable.get("mlflow_tracking_uri"))
+    version = serving_versions(Variable.get("mlflow_tracking_uri"))
     if version is None:
-        raise AirflowSkipException("MLflow에 pctr@champion이 아직 없다")
+        raise AirflowSkipException(f"MLflow에 {SERVING_ARMS[0][0]}@{SERVING_ARMS[0][1]}이 아직 없다")
     config.load_incluster_config()
     apps = client.AppsV1Api()
     namespace = Variable.get("inference_namespace", default_var="inference")
     name = Variable.get("inference_deployment", default_var="inference-server")
     deployment = apps.read_namespaced_deployment(name, namespace)
     if not uses_model_uri(deployment):
-        raise AirflowSkipException(f"{namespace}/{name}에 MODEL_URI가 없다. 재시작해도 champion v{version}을 읽지 않는다")
+        raise AirflowSkipException(f"{namespace}/{name}에 MODEL_URI가 없다. 재시작해도 {describe(version)}을 읽지 않는다")
     serving = (deployment.spec.template.metadata.annotations or {}).get(VERSION_ANNOTATION)
     if serving == version and rollout_done(deployment):
-        raise AirflowSkipException(f"{namespace}/{name}이 이미 champion v{version}을 서빙한다")
+        raise AirflowSkipException(f"{namespace}/{name}이 이미 {describe(version)}을 서빙한다")
     if serving != version:
         # 재시작 annotation과 버전 annotation을 한 번에 바꾼다. 롤아웃이 실패해도 다음 실행이 다시 기다린다.
         now = datetime.now(timezone.utc).isoformat()
         apps.patch_namespaced_deployment(name, namespace, {"spec": {"template": {"metadata": {"annotations": {
             "kubectl.kubernetes.io/restartedAt": now, VERSION_ANNOTATION: version}}}}})
-        print(f"{namespace}/{name} 재시작: champion v{serving} → v{version}")
+        print(f"{namespace}/{name} 재시작: {describe(serving)} → {describe(version)}")
     deadline = time.monotonic() + ROLLOUT_TIMEOUT_S
     while time.monotonic() < deadline:
         if rollout_done(apps.read_namespaced_deployment(name, namespace)):
-            print(f"{namespace}/{name} 재시작 끝 (champion v{version})")
+            print(f"{namespace}/{name} 재시작 끝 ({describe(version)})")
             return
         time.sleep(10)
     raise AirflowException(f"{namespace}/{name}의 새 Pod가 {ROLLOUT_TIMEOUT_S}초 안에 준비되지 않았다")
+
+
+def train_pod(task_id: str, script: str, model_out: str, skip_if_missing: bool = False,
+              **kwargs) -> KubernetesPodOperator:
+    """training set을 만들고 script로 학습하는 Pod. LightGBM·XGBoost가 같은 설정을 쓴다.
+
+    skip_if_missing=True면 이미지에 script가 없을 때 96(skipped)으로 끝낸다. train_xgb.py만 쓴다.
+    train_lgbm.py는 옛 이미지에도 있으므로, 없으면 조용히 넘기지 않고 실패하는 것이 맞다.
+    """
+    guard = ""
+    if skip_if_missing:
+        # 임시: 학습 이미지가 아직 옛 버전이라 script가 없으면 training set을 만들지 않고 96(skipped)으로 끝낸다.
+        # 날짜 제한이 없어 이미지에서 빠지면 매일 조용히 skip되므로, 새 이미지 배포를 확인하면 지운다.
+        guard = (f"if [ ! -f /app/training/{script} ]; then "
+                 f"echo 'train_work_image에 training/{script}가 없다. 학습 이미지를 바꾸기 전이라 건너뛴다' >&2; "
+                 f"exit {SCRIPT_MISSING}; fi; ")
+    return KubernetesPodOperator(
+        task_id=task_id,
+        name=task_id.replace("_", "-"),
+        image="{{ var.value.train_work_image }}",
+        cmds=["sh", "-c"],
+        arguments=[guard +
+                   "python /app/training/build_training_set.py && "
+                   f"python /app/training/{script} --training-set /tmp/training_set.parquet "
+                   f"--model-out {model_out}"],
+        skip_on_exit_code=[SCRIPT_MISSING, NOT_PROMOTED, NOT_ENOUGH_CLICKS],
+        # worker 풀에서만 띄운다(infra #96부터 Spot이 아닌 일반 VM). 고정 노드에는 Airflow·Valkey·MLflow가 있다.
+        node_selector={"pool": "worker"},
+        tolerations=[k8s.V1Toleration(key="workload", operator="Equal", value="worker", effect="NoSchedule")],
+        retries=2,   # 노드 생성 지연·이미지 pull 실패 같은 일시 오류에 다시 돈다
+        # worker 풀은 평소 0대라 노드 생성·이미지 pull에 시간이 걸린다(generate_news와 같은 값)
+        startup_timeout_seconds=600,
+        execution_timeout=timedelta(hours=1),
+        namespace=NAMESPACE,
+        service_account_name=SERVICE_ACCOUNT,
+        image_pull_policy="IfNotPresent",
+        # 가짜 로그 103,244행 학습의 최대 메모리가 2.2GB였다(로컬, 쓰는 행만 행렬로 만든 뒤).
+        # 12/9 운영 실행과 같은 training set(73,092행)으로 LightGBM 2.5GB, XGBoost 2.3GB였다(로컬 max RSS).
+        container_resources=k8s.V1ResourceRequirements(
+            requests={"cpu": "500m", "memory": "3Gi"},
+            limits={"cpu": "2", "memory": "5Gi"},
+        ),
+        env_vars={
+            "GCP_PROJECT_ID": "{{ var.value.gcp_project_id }}",
+            "TRAIN_END": "{{ data_interval_end.isoformat() }}",
+            "TRAIN_DAYS": "{{ var.value.get('train_days', '14') }}",
+            "TRAINING_SET": "/tmp/training_set.parquet",
+            "OMP_NUM_THREADS": "2",   # CPU limit 2와 맞춘다. 없으면 LightGBM·XGBoost가 노드 전체 코어 수만큼 스레드를 띄운다
+            "TRAIN_INCLUDE_SIMULATOR": "{{ var.value.get('train_include_simulator', 'false') }}",
+            "DATA_VALID_FROM": "{{ var.value.get('data_valid_from', '') }}",
+            "CLEAN_BQ_DATASET": "{{ var.value.get('clean_bq_dataset', 'clean') }}",
+            "FEAST_FS_YAML": "feature_store.gcp.yaml",
+            "FEAST_REGISTRY_PATH": "{{ var.value.feast_registry_path }}",
+            "FEAST_BQ_TEMP_DATASET": "{{ var.value.feast_bq_temp_dataset }}",
+            "VALKEY_HOST": "{{ var.value.get('valkey_host', 'valkey.valkey.svc.cluster.local') }}",
+            "MLFLOW_TRACKING_URI": "{{ var.value.mlflow_tracking_uri }}",
+        },
+        get_logs=True,
+        on_finish_action="delete_pod",
+        **kwargs,
+    )
 
 
 with DAG(
@@ -127,48 +226,11 @@ with DAG(
 ) as dag:
     check = PythonOperator(task_id="check_config", python_callable=check_config)
 
-    train = KubernetesPodOperator(
-        task_id="train_pctr",
-        name="train-pctr",
-        image="{{ var.value.train_work_image }}",
-        cmds=["sh", "-c"],
-        arguments=["python /app/training/build_training_set.py && "
-                   "python /app/training/train_lgbm.py --training-set /tmp/training_set.parquet "
-                   "--model-out /tmp/lgbm.txt"],
-        skip_on_exit_code=[98, 99],
-        # worker 풀(Spot)에서만 띄운다. 고정 노드에는 Airflow·Valkey·MLflow가 있다.
-        node_selector={"pool": "worker"},
-        tolerations=[k8s.V1Toleration(key="workload", operator="Equal", value="worker", effect="NoSchedule")],
-        retries=2,   # Spot 노드는 중간에 회수될 수 있다
-        # worker 풀은 평소 0대라 노드 생성·이미지 pull에 시간이 걸린다(generate_news와 같은 값)
-        startup_timeout_seconds=600,
-        execution_timeout=timedelta(hours=1),
-        namespace=NAMESPACE,
-        service_account_name=SERVICE_ACCOUNT,
-        image_pull_policy="IfNotPresent",
-        # 가짜 로그 103,244행 학습의 최대 메모리가 2.2GB였다(로컬, 쓰는 행만 행렬로 만든 뒤).
-        container_resources=k8s.V1ResourceRequirements(
-            requests={"cpu": "500m", "memory": "3Gi"},
-            limits={"cpu": "2", "memory": "5Gi"},
-        ),
-        env_vars={
-            "GCP_PROJECT_ID": "{{ var.value.gcp_project_id }}",
-            "TRAIN_END": "{{ data_interval_end.isoformat() }}",
-            "TRAIN_DAYS": "{{ var.value.get('train_days', '14') }}",
-            "TRAINING_SET": "/tmp/training_set.parquet",
-            "OMP_NUM_THREADS": "2",   # CPU limit 2와 맞춘다. 없으면 LightGBM이 노드 전체 코어 수만큼 스레드를 띄운다
-            "TRAIN_INCLUDE_SIMULATOR": "{{ var.value.get('train_include_simulator', 'false') }}",
-            "DATA_VALID_FROM": "{{ var.value.get('data_valid_from', '') }}",
-            "CLEAN_BQ_DATASET": "{{ var.value.get('clean_bq_dataset', 'clean') }}",
-            "FEAST_FS_YAML": "feature_store.gcp.yaml",
-            "FEAST_REGISTRY_PATH": "{{ var.value.feast_registry_path }}",
-            "FEAST_BQ_TEMP_DATASET": "{{ var.value.feast_bq_temp_dataset }}",
-            "VALKEY_HOST": "{{ var.value.get('valkey_host', 'valkey.valkey.svc.cluster.local') }}",
-            "MLFLOW_TRACKING_URI": "{{ var.value.mlflow_tracking_uri }}",
-        },
-        get_logs=True,
-        on_finish_action="delete_pod",
-    )
+    # control arm(LightGBM, MLflow pctr)
+    train = train_pod("train_pctr", "train_lgbm.py", "/tmp/lgbm.txt")
+    # treatment arm(XGBoost, MLflow pctr_xgb). LightGBM이 champion을 유지(98)·클릭 부족(99)으로 skip돼도 돈다.
+    train_xgb = train_pod("train_pctr_xgb", "train_xgb.py", "/tmp/xgb.json", skip_if_missing=True,
+                          trigger_rule="none_failed")
 
     # 학습이 실패·skip돼도 돈다. champion과 서빙 버전이 같으면 skip한다.
     restart = PythonOperator(task_id="restart_inference_server", python_callable=restart_inference_server,
@@ -178,5 +240,5 @@ with DAG(
     # 학습 결과를 DAG run 상태에 남기는 leaf를 하나 더 둔다(train 실패 → upstream_failed → run 실패, skip → skip).
     train_result = EmptyOperator(task_id="train_result")
 
-    check >> train >> restart
-    train >> train_result
+    check >> train >> train_xgb >> restart
+    [train, train_xgb] >> train_result

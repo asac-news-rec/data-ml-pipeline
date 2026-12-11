@@ -129,11 +129,30 @@ class LogMlflow(unittest.TestCase):
         with self.assertRaises(FakeMlflowException):
             self.run_log(error="INTERNAL_ERROR")
 
-    def test_alias_stays_when_not_promoted(self):
+    def test_loser_new_model_only_registers(self):
+        """새 모델이 지면 champion은 그대로다. A/B treatment는 XGBoost(pctr_xgb)라 challenger alias를 붙이지 않는다."""
         promoted, client, mlflow = self.run_log(champion=self.champion(), champion_auc=0.80, new_auc=0.75)
         self.assertFalse(promoted)
         client.set_registered_model_alias.assert_not_called()
+        client.delete_registered_model_alias.assert_not_called()
         mlflow.lightgbm.log_model.assert_called_once()   # 등록은 한다
+
+    def test_winner_moves_only_champion(self):
+        promoted, client, _ = self.run_log(champion=self.champion(), champion_auc=0.70, new_auc=0.75)
+        self.assertTrue(promoted)
+        client.set_registered_model_alias.assert_called_once_with("pctr", "champion", "5")
+        client.delete_registered_model_alias.assert_not_called()
+
+    def test_model_below_min_auc_is_not_promoted(self):
+        promoted, client, _ = self.run_log(champion=self.champion(), champion_auc=0.50, new_auc=0.54)
+        self.assertFalse(promoted)
+        client.set_registered_model_alias.assert_not_called()
+
+    def test_simulated_only_model_is_not_promoted(self):
+        promoted, client, _ = self.run_log(champion=self.champion(), champion_auc=0.70, new_auc=0.75,
+                                           real_data=False)
+        self.assertFalse(promoted)
+        client.set_registered_model_alias.assert_not_called()
 
     def test_changed_features_register_without_promotion(self):
         promoted, client, mlflow = self.run_log(champion=self.champion(), champion_auc=0.5,
@@ -143,15 +162,32 @@ class LogMlflow(unittest.TestCase):
         mlflow.lightgbm.log_model.assert_called_once()   # 등록은 한다
 
     def test_legacy_position_champion_is_measured_but_not_promoted(self):
-        """옛 champion(position 열)은 그 열 순서로 같은 valid를 재서 기록한다. alias는 사람이 옮긴다."""
+        """옛 champion(position 열)은 그 열 순서로 같은 valid를 재서 기록한다. alias는 사람이 옮긴다.
+
+        비교 기준(champion_valid_auc)은 position=1 입력(/v1/recommend가 넣는 값), 참고 값은 기록된 노출 자리 입력이다.
+        """
+        from unittest import mock
         legacy = ["position"] + T.feature_names()
+        valid = {"position": [3, 1]}
         promoted, client, mlflow = self.run_log(champion=self.champion(), champion_auc=0.60, new_auc=0.75,
-                                                champion_features=legacy, valid_df="valid-df")
+                                                champion_features=legacy, valid_df=valid)
         self.assertFalse(promoted)
         client.set_registered_model_alias.assert_not_called()
-        self.to_matrix.assert_called_once_with("valid-df", legacy)
-        self.evaluate.assert_called_once()
+        self.assertEqual(self.to_matrix.call_args_list,
+                         [mock.call(valid, legacy), mock.call(valid, legacy, request_position=True)])
+        self.assertEqual(self.evaluate.call_count, 2)
         mlflow.log_metrics.assert_any_call({"champion_valid_auc": 0.60})
+        mlflow.log_metrics.assert_any_call({"champion_logged_position_valid_auc": 0.60})
+        reason = mlflow.set_tags.call_args.args[0]["promote_reason"]
+        self.assertIn("alias를 직접 옮긴다", reason)
+        self.assertIn("0.6000 → 0.7500", reason)   # 사람이 볼 position=1 입력 비교 결과
+
+    def test_legacy_champion_without_logged_position_skips_reference_metric(self):
+        legacy = ["position"] + T.feature_names()
+        _, _, mlflow = self.run_log(champion=self.champion(), champion_features=legacy, valid_df={"label": [0]})
+        self.to_matrix.assert_called_once_with({"label": [0]}, legacy)
+        self.assertNotIn("champion_logged_position_valid_auc",
+                         {k for call in mlflow.log_metrics.call_args_list for k in call.args[0]})
 
     def test_unknown_champion_features_are_not_measured(self):
         self.run_log(champion=self.champion(), champion_features=["old_feature"], valid_df="valid-df")
@@ -198,6 +234,19 @@ class MatrixRows(unittest.TestCase):
         legacy = T.to_matrix(df, ["position"] + T.feature_names())
         np.testing.assert_array_equal(legacy[:, 0], np.ones(4, dtype=np.float32))
         np.testing.assert_array_equal(legacy[:, 1:], T.to_matrix(df))
+
+    def test_request_position_uses_logged_position_for_legacy_only(self):
+        """request_position=True면 옛 열 모델의 position 자리에 df의 position(요청 순번·기록된 노출 자리)이 들어간다."""
+        from serving.matrix import is_legacy
+        df = self.frame()
+        names = ["position"] + T.feature_names()
+        legacy = T.to_matrix(df, names, request_position=True)
+        np.testing.assert_array_equal(legacy[:, 0], np.array([3, 7, 1, 20], dtype=np.float32))
+        np.testing.assert_array_equal(legacy[:, 1:], T.to_matrix(df))
+        # 지금 열 모델은 request_position과 상관없이 position을 쓰지 않는다.
+        np.testing.assert_array_equal(T.to_matrix(df, T.feature_names(), request_position=True), T.to_matrix(df))
+        self.assertTrue(is_legacy(names))
+        self.assertFalse(is_legacy(T.feature_names()))
 
     def test_unknown_names_fail(self):
         with self.assertRaises(ValueError):

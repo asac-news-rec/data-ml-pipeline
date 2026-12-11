@@ -24,8 +24,9 @@ def fetch_online(store: FeatureStore, reader_id: str, candidates: list[str], req
          "request_ts": request_time.timestamp(), "position": position}
         for article_id, position in zip(candidates, positions)
     ]
+    # allow_cache=True: 메모리의 registry를 쓴다. Feast 기본값(False)은 부를 때마다 registry 파일(GCS)을 새로 받는다.
     online = store.get_online_features(
-        features=store.get_feature_service(SERVICE), entity_rows=rows,
+        features=store.get_feature_service(SERVICE, allow_cache=True), entity_rows=rows,
     ).to_df()
     online["position"] = [row["position"] for row in rows]
     return online

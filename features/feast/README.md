@@ -3,7 +3,7 @@
 > 상태: **[현재]** 로컬(parquet + SQLite)에서 끝까지 돈다. 오프라인은 BigQuery(`dev_yoonmo`)로도 돈다(training set까지).
 > **[계획]** 온라인을 Valkey로 옮기고, source table을 Airflow가 `feat` 데이터셋에 만든다.
 
-PCTR LightGBM 모델의 피처(일반 9 + 유저 임베딩 768 + 기사 임베딩 768)를 Feast로 정의한다.
+PCTR 모델의 피처(일반 9 + 유저 임베딩 768 + 기사 임베딩 768)를 Feast로 정의한다. 일반 9 중 요청 값 `position`은 모델 입력에서 뺐다(모델 입력은 일반 8, `serving/matrix.py`).
 training set과 추론 서버가 **같은 정의**에서 피처를 꺼내게 하는 것이 목적이다.
 
 ```

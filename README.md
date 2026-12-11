@@ -366,3 +366,213 @@ git add README.md dags/generate_news.py dags/pod_templates/news-generator.yaml t
 git diff --cached --stat
 git diff --cached --check
 ```
+
+## 네이버 실제 뉴스 수집 (`collect_naver_news_postgres`)
+
+**[현재 코드 / 동시 처리 운영 배포 전]** `dags/collect_naver_news_postgres.py`는 `@task.kubernetes`로
+backend의 수집기 이미지를 실행합니다. 실행 명령은 `python -m generate.collect_naver`이며,
+수집 로직·분류 JSON·작업 이미지·의존성은 backend의 `generate/`와 루트 uv 설정에서 관리합니다.
+별도 개발 폴더 `news_crawling`은 실행에 필요하지 않습니다.
+
+| Airflow Variable | 용도 |
+| --- | --- |
+| `news_collector_postgres_image` | backend `generate/Dockerfile.naver`로 빌드·업로드한 전체 이미지 주소 또는 digest |
+| `generator_text_model` | 기존 `generate_news`와 공유하는 OpenRouter 텍스트 모델 ID |
+| `generator_temperature` | 기존 `generate_news`와 공유하는 temperature |
+| `news_collector_min_interval_minutes` | 무작위 대기 최소 분, 기본 30 (30 미만 불가) |
+| `news_collector_max_interval_minutes` | 무작위 대기 최대 분, 기본 45 (최소 이상) |
+| `news_collector_max_articles` | 회당 최대 작업 수, 기본 250 |
+| `news_collector_time_budget_seconds` | DB·목록·기사 처리 시간 예산, 기본 1200초 |
+| `news_collector_workers` | 기사 동시 작업 수, 기본 1, 허용 1~8. 같은 이미지에서 1 → 2 → 4 비교 |
+| `news_collector_shutdown_grace_seconds` | 예산 소진·중단 이후 진행 중 작업 종료 유예, 기본 180초, 허용 1~900 |
+| `news_collector_max_attempts` | 새 기사 작업의 최대 시도 횟수, 기본 5 (최초 포함) |
+| `news_collector_discard_previous_unfinished` | 이전 회차 미완료 작업 정리, 기본 true |
+| `news_collector_min_delay_seconds` | 네이버 요청 최소 간격, 기본 2초 |
+| `news_collector_max_delay_seconds` | 네이버 요청 최대 간격, 기본 5초 |
+| `news_collector_completed_retention_days` | 완료 작업 기록 보관일, 기본 7일 (뉴스 자체 보존) |
+
+기존 LocalExecutor를 유지하며 `airflow` namespace의 `airflow-task` 계정과 기존 Secret Manager
+참조·`cloud-sql-proxy:5432`를 재사용합니다. PVC·Pod YAML은 사용하지 않고 설정은 Python 객체로 정의합니다.
+기사·대기열·재시도·중단 시각은 PostgreSQL에, 이미지 주소는 네이버 원본 URL로 저장합니다.
+DB 테이블·컬럼·인덱스·권한 준비는 infra 소유이며 SQL은 이 저장소에 복사하지 않습니다.
+
+모델과 temperature는 기존 생성기의 Variable을 직접 읽어 `--text-model`, `--temperature`로
+전달합니다. 별도 `news_collector_text_model`에 값을 복사하지 않습니다. 수집기 이미지 주소는
+`news_collector_postgres_image`로 별도 관리합니다. 환경변수로 설정하면 각각
+`AIRFLOW_VAR_GENERATOR_TEXT_MODEL`, `AIRFLOW_VAR_GENERATOR_TEMPERATURE`,
+`AIRFLOW_VAR_NEWS_COLLECTOR_POSTGRES_IMAGE`를 사용합니다. 코드 배포 후 이 세 설정을 바꾸면
+다음 실행에 반영되며, 실행 중인 Pod의 설정은 바뀌지 않습니다. temperature 인자를 지원하는
+새 수집기 이미지를 먼저 업로드하고 변경한 DAG를 반영합니다. 이번 DAG는 `--workers`와
+`--shutdown-grace-seconds`를 전달하므로 두 인자를 지원하는 새 이미지와 함께 전환해야 합니다.
+이전 이미지를 등록한 채 새 DAG만 활성화하면 실행 인자 오류로 실패합니다.
+
+새 DAG는 최초 등록 시 일시 중지됩니다. 기존 `generate_news`를 중지하고 실행 중인 작업이 끝난 뒤
+DB와 수집기 이미지·설정을 확인하고 활성화합니다. 실행 중·대기 중인 DagRun이 없다면 수동 실행을
+요청해 검증합니다. Airflow 3.2.2에서는 Pause 상태에서 trigger해도 대기만 합니다.
+기존 DAG 파일은 유지합니다.
+**[현재 코드 / #82 운영 반영 전]** 기반 스케줄은 30분 DeltaTriggerTimetable을 사용합니다. 이전 DagRun이 끝나면
+다음 회차가 시작되며 plan_collection_time → wait_for_collection → collect_and_store 순서로 진행합니다.
+기반 트리거와 실제 수집 전 무작위 대기는 별개입니다. 각 회차는 30분 이상 대기하므로 정상 완료 시에는
+기반 트리거 간격도 이미 지나 있어 다음 회차를 곧 시작할 수 있습니다. 기반 스케줄은 임의의 짧은 값으로
+바꾸지 않으며 대기 범위는 기존 Airflow Variable로 조정합니다.
+
+기존 CronTriggerTimetable은 실행 구간의 시작과 끝이 같은 시각입니다. 이를 @continuous로 바로
+전환하면 마지막 구간 끝이 다음 실행의 논리 시각이 되어 기존 기록과 충돌할 수 있습니다.
+DeltaTriggerTimetable은 다음 지점으로 전진하므로 기존 DagRun 삭제·수정 없이 전환합니다.
+스케줄러의 run already exists; skipping dagrun creation이 반복된다면 30~45분 대기 상태가 아니라
+새 DagRun 생성 실패입니다. 이는 #82 스케줄 변경의 배경이며, 이번 동시 처리 전환에는
+새 수집기 이미지와 DAG를 함께 반영합니다.
+회차 시작 시각에서 기본 30~45분 뒤를 무작위 목표 시각으로 정하고, 같은 run_id의 재시도에서도
+목표를 유지합니다. 최초 활성화·수동 실행도 30~45분 대기합니다. 실제 수집 간격에는 이전 수집의
+처리 시간과 플랫폼 준비 시간도 포함됩니다. 최소 대기 시간을 지키며 정각 기준 jitter로 30분 미만
+간격이 생기는 방식을 사용하지 않습니다.
+
+wait_for_collection은 DateTimeSensorAsync로 deferred 상태가 되어 worker 슬롯을 반환합니다.
+대기 중 collector Pod가 보이지 않는 것이 정상이며 기존 triggerer를 사용합니다. 별도 플러그인,
+Airflow 서버 이미지·Helm 변경은 필요하지 않습니다. max_active_runs=1, catchup=False를 유지하고
+동일 회차의 태스크 재시도는 최대 2회·5분 간격입니다. 대기 범위가 잘못되면 수집 요청 전에 실패합니다.
+모든 선택 설정은 Variable이 없으면 표의 기본값을 사용하며 AIRFLOW_VAR_ 접두사와 대문자 이름의
+환경변수로도 지정할 수 있습니다. 실행 중인 Pod의 값은 변경하지 않습니다.
+
+수집기는 새 회차에서 이전 pending·retry·임대 만료 processing을 정리하고, 같은 회차 재시도에서는
+본문·AI 체크포인트를 유지합니다. 최종 뉴스·유효한 작업 임대·dead 원본 ID·서비스 cooldown은 보존합니다.
+기본 250개 작업 또는 1200초 예산에 도달하면 새 작업을 시작하지 않습니다. 기사 작업은
+`news_collector_workers`개까지 실행하며, 각 작업자가 DB 연결·HTTP 세션을 분리하고 네이버 요청 제한과
+서비스 중단 신호를 공유합니다. DAG 실행 수는 여전히 하나이며, Pod를 여러 개 만드는 방식이 아닙니다.
+
+예산 소진·중단 시 신규 요청을 멈추고 이미 진행 중인 작업의 완료·체크포인트 저장을 시도합니다.
+기본 종료 유예는 180초입니다. 실행 중인 스레드를 `Future.cancel()`로 종료할 수 없으므로,
+DAG 래퍼는 **수집 예산 + 종료 유예 + 준비 여유 120초**를 자식 프로세스 실행 상한으로 설정합니다.
+기본 상한은 1500초(25분)이며 Secret Manager 등 프로세스 시작 준비도 포함합니다. 상한에 도달하면
+`subprocess.run(timeout=...)`가 자식을 강제 종료·회수하고 `TimeoutExpired`를 Airflow 실패로 전파합니다.
+유예 시간은 collector 안의 정상 종료 절차이며, 래퍼의 timeout 자체가 SIGTERM 유예를 주는 것은 아닙니다.
+Pod 준비 상한 600초와 task 전체 상한 3600초를 고려해 래퍼 상한은 3000초 이하여야 합니다.
+범위를 벗어난 worker·유예·예산 조합은 자식 실행 전에 거부합니다.
+
+강제 종료 직전의 미저장 AI 응답은 재호출될 수 있지만, DB의 최종 기사 저장·작업 완료 트랜잭션과
+원본 ID 제약으로 중복 적재를 막습니다. 같은 회차 재시도는 남은 체크포인트를 활용합니다. 처리하지 않은 기사의 영구 보관을 보장하지 않는 현재 목록 중심
+정책이며, 정리 후에도 목록에 다시 등장한 기사는 재등록될 수 있습니다.
+max_active_runs=1은 서로 다른 DAG 사이의 실행을 막지 않으므로 기존 가상 생성기와 동시에 활성화하지 않습니다.
+
+
+### 수집기 배포와 운영 전환
+
+**[현재 코드 / 운영 반영 전]** `.github/workflows/naver-dag-ci.yml`은 Airflow 3.2.2와
+Kubernetes provider 10.17.1·standard provider 1.13.1로 수집 DAG의 로딩·설정 렌더링·실제 Pod 구성과 기존 생성기 DAG
+회귀 검사를 실행합니다. 클러스터·뉴스·AI·DB에는 접속하지 않습니다.
+
+배포는 수집기 이미지 업로드와 DAG 반영 두 단계입니다. 현재 infra의
+`helm/airflow/values.yaml`은 이 저장소 main의 `dags/`를 GitSync하므로 변경한 DAG를 main에
+반영하면 됩니다. 이 변경에 Airflow 서버 이미지 재빌드나 Helm 재설치는 필요하지 않습니다.
+
+1. backend의 수집기 변경을 main에 반영하고 `naver-collector-ci` 성공을 확인합니다.
+2. backend Actions → `naver-collector-cd` → Run workflow → main에서 실행하고 Summary의
+   `news-collector:<SHA>` 전체 주소를 복사합니다. `generator-cd`·`ranking-cd` 주소를 사용하지 않습니다.
+3. 기존 DB 컬럼·테이블·UNIQUE 인덱스·news_app 권한을 재사용합니다. 이번 변경의 DDL 추가는 없습니다.
+4. collector DAG를 Pause하고 기존 실행 종료를 확인한 후 새 이미지·설정을 등록합니다.
+   이 저장소의 #80 DAG 변경을 main에 반영하고 GitSync·파싱 완료를 확인한 뒤 Unpause합니다.
+5. 아래 명령을 배스천에서 실행합니다. 스케줄러 Pod 이름이 바뀌었다면 조회한 이름을 사용합니다.
+
+```bash
+kubectl -n airflow get pods
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow dags list-import-errors
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow dags list
+```
+
+새 DAG는 `collect_naver_news_postgres`입니다. import 오류가 없어야 합니다.
+이미 운영 중인 수집기를 교체할 때는 아래 명령으로 먼저 Pause하고, running 실행이 종료된 것을
+확인한 뒤 이미지·설정을 바꿉니다. Pause가 실행 중 작업을 강제 종료하지는 않습니다.
+
+```bash
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow dags pause collect_naver_news_postgres -y
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow dags list-runs collect_naver_news_postgres --state running
+```
+
+ 다음 명령의
+이미지 자리에는 앞에서 복사한 **실제 수집기 주소**를 넣습니다. 모델·temperature는 기존 값을 조회하며
+새 값으로 덮어쓰거나 별도 Variable에 복사하지 않습니다.
+
+```bash
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- \
+  airflow variables set news_collector_postgres_image '<naver-collector-cd Summary의 전체 이미지 주소>'
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow variables get generator_text_model
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow variables get generator_temperature
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow variables set news_collector_min_interval_minutes 30
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow variables set news_collector_max_interval_minutes 45
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow variables set news_collector_max_articles 250
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow variables set news_collector_time_budget_seconds 1200
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow variables set news_collector_workers 1
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow variables set news_collector_shutdown_grace_seconds 180
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow variables set news_collector_max_attempts 5
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow variables set news_collector_discard_previous_unfinished true
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow dags pause generate_news -y
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow dags list-runs generate_news --state running
+```
+
+새 이미지·DAG·설정은 Pause 상태에서 함께 전환합니다. 먼저 `workers=1`로 계측 기준을 확인하고,
+같은 이미지의 `news_collector_workers`만 2로 바꾸어 다음 회차를 비교합니다. 모델·temperature·요청 간격·
+회당 한도는 비교 중 고정합니다. 처리량 개선과 오류·429·DB 연결·Pod CPU·메모리 결과를 확인한 뒤
+4를 검토하며, 문제가 있으면 1로 복원합니다. 이미 실행 중인 Pod에는 새 값이 적용되지 않습니다.
+동시 작업 수 증가로 시간 예산 내 처리 건수가 늘면 OpenRouter 총 비용도 늘 수 있습니다.
+
+기존 실행이 없음을 확인한 후 활성화합니다. 활성화 후 이미 running/queued가 있으면
+추가 trigger 없이 그 실행을 확인합니다. 없다면 아래 trigger로 즉시 한 번 실행합니다.
+
+```bash
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow dags unpause collect_naver_news_postgres -y
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow dags list-runs collect_naver_news_postgres
+# 위 조회에서 running/queued가 없을 때만 실행합니다.
+kubectl -n airflow exec airflow-scheduler-0 -c scheduler -- airflow dags trigger collect_naver_news_postgres
+kubectl -n airflow get pods -l dag_id=collect_naver_news_postgres
+# Pod가 Running일 때 실시간 로그를 확인합니다. Ctrl+C는 로그 보기만 종료합니다.
+kubectl -n airflow logs -f -l dag_id=collect_naver_news_postgres -c base --tail=100
+```
+
+대기 중에는 wait_for_collection의 deferred 상태와 plan_collection_time 로그의 목표 시각을 확인합니다.
+수집 완료 시 Pod는 삭제됩니다. 이후 로그는 Airflow 화면의 collect_and_store → Logs에서 확인합니다.
+Airflow의 success와 함께 아래 newsdb 결과를 확인합니다. 기사별 오류·cooldown을 DB에 기록하고
+정상 종료할 수 있으므로 success만으로 실제 저장 성공을 판단하지 않습니다.
+
+```sql
+SELECT updated_at, metadata AS last_run
+FROM public.news_collector_state
+WHERE service = 'collector';
+
+SELECT service, blocked_until, status_code, reason
+FROM public.news_collector_state
+WHERE blocked_until > CURRENT_TIMESTAMP;
+
+SELECT title, publisher, category, subcategory, published_at, source_article_id
+FROM public.news_articles
+WHERE source = 'naver'
+ORDER BY published_at DESC
+LIMIT 10;
+```
+
+`last_run.status`, `settings`, `discarded_jobs`, `stop_reason`, `elapsed_seconds`, `inserted`,
+`job_errors`, `listing_errors`와 단계별 측정 요약을 확인합니다. 개별 JSON 로그는
+Cloud Logging에서 실행 ID·기사 ID로 조회하고, 로그 기반 측정항목·Monitoring 대시보드는 Infra가
+별도로 적용합니다. 동시 처리 때문에 기사별 경과시간 합계는 전체 실행시간보다 클 수 있습니다.
+새 DB 테이블·PVC·IAM 확장은 이번 DAG 변경에 필요하지 않습니다. cooldown이면
+`blocked_until` 이후 재개를 기다리며 반복 수동 실행으로 대기 상태를 우회하지 않습니다.
+동시 처리만 되돌릴 때는 `news_collector_workers=1`로 설정합니다. 새 버전 전체를 롤백할 때는
+DAG Pause → 실행 종료 확인 → 이전 DAG와 호환되는 이전 수집기 이미지·설정 함께 복원 순서입니다.
+새 DAG에 이전 이미지만 등록하면 새 CLI 인자를 인식하지 못할 수 있습니다.
+가상 생성기로 되돌려야 한다면 새 수집기 실행 종료를 확인한 뒤 `generate_news`를 Unpause합니다.
+이 변경은 새 GCP 자원·PVC를 추가하지 않습니다. 실행 비용은 기존 GKE 작업 Pod와 OpenRouter 요청입니다.
+
+#80 롤백 시 collector DAG를 Pause하고 진행 중 실행 종료를 확인한 뒤 이전 DAG와 수집기 이미지·
+설정을 함께 복원합니다. 미완료 정리를 끄려면 news_collector_discard_previous_unfinished=false를
+지정합니다. 이미 정리된 대기 행은 복원되지 않으며 최종 뉴스는 유지됩니다. 기사·시간 상한을 늘리면
+네이버 요청량과 OpenRouter 비용도 늘 수 있으므로 실행 보고서의 처리량을 함께 확인합니다.
+
+
+### 네이버 DAG 변경 검증
+
+`tests/test_collect_naver_news_postgres.py`는 운영과 같은 Airflow 3.2.2,
+Kubernetes provider 10.17.1, standard provider 1.13.1에서 DAG import·직렬화·최종 Pod 생성,
+모델·temperature·이미지 및 동시 작업/유예 설정 전달, 잘못된 값의 실행 전 차단을 검사합니다.
+래퍼 timeout의 구조화 로그·실패 전파와 실제 Python 자식의 강제 종료·회수도 검사합니다.
+실제 프로세스 종료 테스트에서는 운영 상한을 0.5초로 축소하며 외부 API·GKE를 호출하지 않습니다.
+기존 생성기 DAG 회귀 검증은 `tests/test_generate_news.py`로 유지합니다.
+CI `.github/workflows/naver-dag-ci.yml`이 같은 핀 버전으로 두 테스트를 실행합니다.
