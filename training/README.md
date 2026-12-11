@@ -1,6 +1,13 @@
-# baseline LightGBM 학습
+# PCTR 학습 (LightGBM · XGBoost)
 
-Feast training set(`features/feast/data/training_set.parquet`)으로 PCTR baseline LightGBM을 학습한다.
+Feast training set(`features/feast/data/training_set.parquet`)으로 PCTR 모델을 학습한다.
+
+| 스크립트 | 모델 | MLflow 등록 이름 | A/B arm(`serving/ab.yaml`) |
+|---|---|---|---|
+| `training/train_lgbm.py` | LightGBM (baseline) | `pctr` | control |
+| `training/train_xgb.py` | XGBoost | `pctr_xgb` | treatment |
+
+두 스크립트는 모델만 다르다. 같은 training set, 같은 피처 열(`serving/matrix.py`), 같은 fit/calib/valid 분할·negative sampling(`train_xgb.py`가 `train_lgbm.py` 함수를 그대로 쓴다), 같은 Platt 보정, 같은 champion 교체 규칙(`should_promote`)이다. 아래 설명은 LightGBM 기준이고 XGBoost도 같다(차이는 「XGBoost」 절).
 
 입력은 일반 9열 + `u_emb` 768 + `a_emb` 768 + `label` + `split`이다. `label`은 impression 기준 클릭 여부다.
 
@@ -21,13 +28,38 @@ uv run --frozen --extra train python training/train_lgbm.py \
 - `fit`·`calib`·`valid` 중 하나라도 클릭이 20건(`--min-clicks`)보다 적으면 학습하지 않고 종료 코드 99로 끝난다.
 - cold `u_emb`는 NaN으로 두고 LightGBM의 결측 처리에 맡긴다.
 
+## XGBoost (`train_xgb.py`, A/B treatment)
+
+```bash
+uv run --frozen --extra train python training/train_xgb.py \
+  --training-set features/feast/data/training_set.parquet \
+  --model-out models/xgb.json
+```
+
+- `train_lgbm.py`와 같은 함수로 데이터를 나누고 뽑는다(`split_calibration`, `sample_negatives`, 같은 `--seed`면 같은 행).
+- 기본 파라미터: `max_depth` 4, `eta` 0.05, `colsample_bytree` 0.3(LightGBM `feature_fraction`과 같다), `subsample` 0.8, `lambda` 1, `tree_method` hist, 최대 500 round, `calib` AUC로 early stopping 50. 탐색(HPO)은 하지 않는다.
+- 보정: `calib`에서 margin으로 Platt scaling을 맞추고, leaf 값에 `a`를 곱하고 `base_score`를 바꿔 모델에 넣는다. 그래서 `predict()`(추론 서버는 `inplace_predict`)가 보정된 pctr을 낸다. 바꾼 모델 예측이 공식과 1e-4 넘게 다르면 멈춘다(XGBoost 모델 형식이 바뀐 경우).
+- MLflow 등록 이름은 `pctr_xgb`(`MODEL_NAME`으로 바꾼다), `mlflow.xgboost`, JSON 형식. champion 교체 규칙은 LightGBM과 같고 비교 대상은 `pctr_xgb`의 이전 champion이다. run tag `model_type=xgboost`.
+- 패키지는 `xgboost-cpu`다(같은 `xgboost` 모듈, GPU용 `nvidia-nccl`이 딸려 오지 않는다).
+
+12/9 로컬 비교(운영 BigQuery 읽기 + Feast로 `build_training_set.py`와 같은 방식으로 만든 training set, 운영 실행과 같은 `TRAIN_END`·`DATA_VALID_FROM`·`TRAIN_INCLUDE_SIMULATOR`, `OMP_NUM_THREADS=2`):
+
+| training set | 행 (valid 클릭) | LightGBM valid AUC | XGBoost valid AUC (`max_depth` 4) | 참고: `max_depth` 6 | 시간 LightGBM → XGBoost | 최대 메모리 LightGBM → XGBoost |
+|---|---|---|---|---|---|---|
+| 12/8 02:30 운영 실행(pctr v7)과 같은 조건 | 64,523 (247) | 0.7621 | **0.7651** | 0.7703 | 10초 → 105초 | 2.6GB → 2.4GB |
+| 12/9 02:30 운영 실행(pctr v8)과 같은 조건 | 73,092 (173) | 0.7306 | **0.7385** | 0.6859 | 18초 → 159초 | 2.5GB → 2.3GB |
+
+- LightGBM 값은 운영 MLflow 기록(v7 0.7621, v8 0.7306)과 같다.
+- valid 클릭이 247·173건이라 AUC 표준오차가 약 0.02다. 두 모델 차이(+0.003·+0.008)는 이 안이다. 그래서 A/B로 실제 클릭률을 비교한다.
+- `max_depth` 6은 날짜마다 크게 흔들려(0.7703·0.6859) 4를 기본으로 뒀다.
+
 ## MLflow (선택)
 
 `MLFLOW_TRACKING_URI`가 있으면 실험 기록과 모델 등록을 한다. `MODEL_NAME` 기본값은 `pctr`이고, 등록 뒤 같은 `valid`로 잰 AUC가 이전 champion보다 높을 때만 `champion` alias를 옮긴다. champion이 7일(`--champion-max-age-days`, 임시값)보다 오래되면 AUC 하락이 0.02(`--max-auc-drop`) 안일 때만 옮긴다. 새 모델 AUC가 0.55(`--min-auc`)보다 낮으면 첫 모델이어도 옮기지 않는다(상류 피처가 깨진 모델 차단).
 
 training set에 `simulated` 열이 없으면 등록만 하고 champion은 옮기지 않는다. `simulated` 열은 `training/build_training_set.py`가 실제 로그로 만들 때만 붙인다. 그래서 아래 예시처럼 `--training-set` 없이 로컬 가짜 로그로 학습한 모델은 champion이 되지 않는다.
 
-champion과 피처 열(이름·순서)이 다르면 새 모델을 등록만 하고 champion은 옮기지 않는다. 지금 떠 있는 추론 서버 이미지가 새 열을 읽지 못할 수 있기 때문이다. 피처를 바꿀 때는 학습 이미지 → 새 모델 등록 → 새 추론 서버 이미지 배포 → MLflow에서 그 버전에 champion alias를 직접 옮김 순서로 한다. 다음 `train_pctr` 실행의 `restart_inference_server`가 바뀐 champion을 보고 추론 서버를 재시작한다. 이때 `challenger`가 옛 피처 열 모델을 가리키면 새 추론 서버는 그 arm도 champion으로 점수를 낸다. A/B를 다시 나누려면 `challenger` alias도 새 열 모델로 옮긴다. 추론 서버는 시작할 때 모델 피처 열이 `serving/matrix.py`와 다르면 뜨지 않는다.
+champion과 피처 열(이름·순서)이 다르면 새 모델을 등록만 하고 champion은 옮기지 않는다. 지금 떠 있는 추론 서버 이미지가 새 열을 읽지 못할 수 있기 때문이다. 피처를 바꿀 때는 학습 이미지 → 새 모델 등록 → 새 추론 서버 이미지 배포 → MLflow에서 그 버전에 champion alias를 직접 옮김 순서로 한다(`pctr`·`pctr_xgb` 둘 다). 다음 `train_pctr` 실행의 `restart_inference_server`가 바뀐 champion을 보고 추론 서버를 재시작한다. 이때 `pctr_xgb@champion`이 옛 피처 열 모델을 가리키면 새 추론 서버는 treatment arm도 LightGBM으로 점수를 내고 실험을 끈다. A/B를 다시 나누려면 `pctr_xgb`의 champion alias도 새 열 모델로 옮긴다. 추론 서버는 시작할 때 control 모델 피처 열이 `serving/matrix.py`와 다르면 뜨지 않는다.
 
 입력 행렬(열 순서·결측 채우기)은 `serving/matrix.py` 하나를 추론 서버와 같이 쓴다. 학습 이미지는 저장소 전체를 `/app`에 두므로 `serving/matrix.py`도 들어 있다.
 
@@ -75,18 +107,21 @@ GCP_PROJECT_ID=final-project-513508 \
 
 매일 02:30 KST에 돈다. 사람이 하는 단계는 없다.
 
-1. `training/build_training_set.py`: `clean.served`·`clean.actions`로 label을 만들고 Feast offline에서 served 시점 피처를 붙인다.
+1. `train_pctr` Pod: `training/build_training_set.py`로 training set을 만들고 `training/train_lgbm.py`로 학습·등록한다. champion과 비교한다.
+   training set은 `clean.served`·`clean.actions`로 label을 만들고 Feast offline에서 served 시점 피처를 붙인다.
    최근 14일, 마지막 24시간은 valid, 끝 3시간은 클릭이 도착하지 않았을 수 있어 뺀다(모두 임시값).
-2. `training/train_lgbm.py`: 학습하고 MLflow에 등록한다. champion과 비교한다.
-3. champion이나 challenger가 바뀌었으면 추론 서버를 롤링 재시작하고 새 Pod가 준비될 때까지 기다린다.
+2. `train_pctr_xgb` Pod: 같은 `TRAIN_END`로 training set을 다시 만들고 `training/train_xgb.py`로 학습·등록한다(`pctr_xgb`). `train_pctr`가 성공하거나 skip(96·98·99)됐을 때만 돈다. 실패하면 돌지 않는다.
+   training set 쿼리가 하루 두 번 돈다. 12/9 실행 구간 기준 한 번에 약 0.21GB를 읽는다(entity 쿼리 dry run 59.6MB + Feast 원천 표 `feat.article_profile`·`reader_profile`·`reader_activity`·`reader_article` 전체 146MB 상한). 두 번째 Pod 때문에 한 달 약 6GB를 더 읽는다. GCS에 한 번만 쓰고 두 Pod가 같이 읽는 방식은 쓰기 권한과 정리 규칙이 새로 필요해서, 행 수가 늘어 비용이 커지면 바꾼다.
+3. `pctr@champion`이나 `pctr_xgb@champion`이 바뀌었으면 추론 서버를 롤링 재시작하고 새 Pod가 준비될 때까지 기다린다.
 
-A/B 테스트(`serving/ab.yaml`)용으로 비교에서 진 쪽에 `challenger` alias를 붙인다. 새 모델이 지면 새 모델, 이기면 직전 champion이다. 어느 쪽이든 같은 기준을 건다: 이번 `valid`로 잰 AUC가 `--min-auc` 이상이고 피처 열이 지금 코드와 같아야 한다(새 모델은 실제 로그 학습이어야 한다). 기준을 못 넘으면 이렇게 한다.
-- champion을 바꾸지 않았으면(새 모델이 졌는데 하한 미달·피처 열 다름·실제 로그 학습 아님) `challenger` alias를 그대로 둔다. 예전 challenger는 지금 champion과 비교해 기준을 통과한 모델이라 실험이 끊기지 않는다.
-- champion을 바꿨는데 밀려난 champion이 기준 미달이면 `challenger` alias를 지운다. 예전 challenger는 옛 champion과 비교해 진 모델이라 새 champion과는 비교한 적이 없다.
+배포 순서: 학습 이미지를 빌드·등록하고 Airflow Variable `train_work_image`를 새 태그로 바꾼 뒤 DAG를 배포한다. DAG가 먼저 배포되면 `train_pctr_xgb`는 옛 이미지에 `training/train_xgb.py`가 없어 96으로 skip된다. 그날 `train_result`는 skipped, DAG run은 success이고, `train_pctr`·`restart_inference_server`는 평소대로 돈다. 로그에 "train_work_image에 training/train_xgb.py가 없다"가 남는다. 이 가드는 `train_pctr_xgb`에만 있는 임시 가드다. `train_lgbm.py`는 옛 이미지에도 있으므로 `train_pctr`는 스크립트가 없으면 실패한다. 가드는 날짜 제한 없이 돌아서 이미지에서 `train_xgb.py`가 빠지면 매일 조용히 skip되고 treatment arm이 옛 모델에 고정된다. 새 이미지 배포를 확인하면 가드를 지운다.
+
+A/B 첫 설계(`pctr-ab-001`, #85)는 비교에서 진 LightGBM에 `challenger` alias를 붙였다. 지금 A/B는 XGBoost와 비교하므로 `train_lgbm.py`는 `challenger`를 붙이지 않는다. 운영 MLflow `pctr`에는 `champion` alias만 있다(12/9 확인).
 
 | 종료 코드 | 뜻 | Airflow |
 |---|---|---|
 | 0 | champion을 바꿨다 | 추론 서버 재시작 |
+| 96 | 학습 이미지에 `training/train_xgb.py`가 없다(DAG를 이미지보다 먼저 배포한 날, `train_pctr_xgb`만). training set을 만들기 전에 끝난다. 97은 #91 데이터 품질 실패가 쓰므로 피했다 | skipped |
 | 98 | 새 모델이 더 낫지 않다 | skipped |
 | 99 | 클릭이 부족하다 | skipped |
 
