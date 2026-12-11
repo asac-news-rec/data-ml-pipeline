@@ -13,6 +13,10 @@
   python training/excluded_readers.py --dry-run --reason x files...   # BigQuery에 쓰지 않고 개수만 본다
 
 같은 reader_id가 이미 있으면 다시 넣지 않는다(MERGE). 그래서 같은 파일을 두 번 넣어도 행이 늘지 않는다.
+reason은 처음 등록값을 남긴다. 예외는 하나다: 이미 있는 독자를 `--reason "수집기 ..."`로 다시 등록하면
+reason을 `수집기 ... (이전: <옛 reason>)`으로 바꾼다. 부하 시험 등으로 등록했던 독자를 나중에 수집기로 쓸 때
+training/sql/ab_ctr_daily.sql이 그 독자의 노출을 첫 action 전에도 collector로 세게 하기 위해서다.
+학습(build_training_set.py)은 reason을 보지 않으므로 학습 결과는 바뀌지 않는다.
 
 환경변수:
   GCP_PROJECT_ID     BigQuery 프로젝트
@@ -47,6 +51,8 @@ USING (
   FROM UNNEST(@rows) GROUP BY reader_id
 ) AS n
 ON t.reader_id = n.reader_id
+WHEN MATCHED AND STARTS_WITH(@reason, '수집기') AND NOT STARTS_WITH(t.reason, '수집기') THEN
+  UPDATE SET reason = CONCAT(@reason, ' (이전: ', t.reason, ')')
 WHEN NOT MATCHED THEN
   INSERT (reader_id, reason, source_file, added_at)
   VALUES (n.reader_id, @reason, n.source_file, CURRENT_TIMESTAMP())
@@ -118,7 +124,11 @@ def main(argv: list[str] | None = None) -> None:
     job = client.query(MERGE.format(table=table), job_config=bigquery.QueryJobConfig(
         query_parameters=[param, bigquery.ScalarQueryParameter("reason", "STRING", args.reason)]))
     job.result()
-    print(f"{table}: 새로 넣은 독자 {job.num_dml_affected_rows or 0:,}명")
+    n = job.num_dml_affected_rows or 0
+    if args.reason.startswith("수집기"):
+        print(f"{table}: 새로 넣거나 reason을 수집기로 바꾼 독자 {n:,}명")
+    else:
+        print(f"{table}: 새로 넣은 독자 {n:,}명")
 
 
 if __name__ == "__main__":

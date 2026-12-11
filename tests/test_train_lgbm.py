@@ -127,11 +127,30 @@ class LogMlflow(unittest.TestCase):
         with self.assertRaises(FakeMlflowException):
             self.run_log(error="INTERNAL_ERROR")
 
-    def test_alias_stays_when_not_promoted(self):
+    def test_loser_new_model_only_registers(self):
+        """새 모델이 지면 champion은 그대로다. A/B treatment는 XGBoost(pctr_xgb)라 challenger alias를 붙이지 않는다."""
         promoted, client, mlflow = self.run_log(champion=self.champion(), champion_auc=0.80, new_auc=0.75)
         self.assertFalse(promoted)
         client.set_registered_model_alias.assert_not_called()
+        client.delete_registered_model_alias.assert_not_called()
         mlflow.lightgbm.log_model.assert_called_once()   # 등록은 한다
+
+    def test_winner_moves_only_champion(self):
+        promoted, client, _ = self.run_log(champion=self.champion(), champion_auc=0.70, new_auc=0.75)
+        self.assertTrue(promoted)
+        client.set_registered_model_alias.assert_called_once_with("pctr", "champion", "5")
+        client.delete_registered_model_alias.assert_not_called()
+
+    def test_model_below_min_auc_is_not_promoted(self):
+        promoted, client, _ = self.run_log(champion=self.champion(), champion_auc=0.50, new_auc=0.54)
+        self.assertFalse(promoted)
+        client.set_registered_model_alias.assert_not_called()
+
+    def test_simulated_only_model_is_not_promoted(self):
+        promoted, client, _ = self.run_log(champion=self.champion(), champion_auc=0.70, new_auc=0.75,
+                                           real_data=False)
+        self.assertFalse(promoted)
+        client.set_registered_model_alias.assert_not_called()
 
     def test_changed_features_register_without_promotion(self):
         promoted, client, mlflow = self.run_log(champion=self.champion(), champion_auc=0.5,

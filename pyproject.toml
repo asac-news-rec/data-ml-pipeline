@@ -27,10 +27,12 @@ embed = [
   "google-cloud-bigquery",
   "google-cloud-secret-manager",
 ]
-# 학습 Job 이미지 (LightGBM, MLflow)
+# 학습 Job 이미지 (LightGBM, XGBoost, MLflow)
+# xgboost-cpu는 xgboost와 같은 모듈이고 GPU용 nvidia-nccl(수백 MB)이 딸려 오지 않는다.
 train = [
   "feast[gcp,redis]==0.68.0",
   "lightgbm",
+  "xgboost-cpu",
   "scikit-learn",
   "mlflow",
   "optuna",
@@ -38,12 +40,13 @@ train = [
   "pyarrow",
   "numpy",
 ]
-# 추론 서버 이미지 (FastAPI, Feast online, LightGBM, MLflow model load)
+# 추론 서버 이미지 (FastAPI, Feast online, LightGBM·XGBoost, MLflow model load)
 serving = [
   "fastapi",
   "uvicorn[standard]",
   "feast[gcp,redis]==0.68.0",
   "lightgbm",
+  "xgboost-cpu",
   "scikit-learn",
   "mlflow",
   "pandas",

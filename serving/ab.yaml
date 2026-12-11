@@ -1,0 +1,22 @@
+# A/B 테스트 설정. 추론 서버가 시작할 때 읽는다(serving/ab.py).
+# 독자는 sha256(salt:reader_id) % 100 버킷으로 arm에 고정된다. percent는 위 arm부터 버킷을 차지한다.
+# percent 합은 100이어야 한다. 비율을 바꾸면 이미지를 다시 배포해야 한다.
+# arm마다 MLflow 등록 모델 model@alias를 읽는다(12/8 멘토링: 다른 모델끼리 비교한다).
+#   control:   pctr@champion     LightGBM. training/train_lgbm.py가 매일 학습하고 비교에서 이기면 champion을 옮긴다
+#   treatment: pctr_xgb@champion XGBoost. training/train_xgb.py가 같은 training set으로 같은 규칙을 쓴다
+# 첫 arm URI는 Deployment env MODEL_URI와 같아야 한다(다르면 롤백으로 보고 실험을 끈다).
+# treatment 모델이 없으면 control 모델로 점수를 내고 실험을 끈다(ab_arm=null).
+# model·alias를 바꾸면 dags/train_pctr.py SERVING_ARMS도 같이 바꾼다(추론 서버 재시작 조건).
+# salt를 바꾸면 독자가 arm에 다시 섞인다. 새 실험을 시작할 때만 experiment와 같이 바꾼다.
+# pctr-ab-001은 champion·challenger(둘 다 LightGBM) 비교였다. arm의 뜻이 바뀌어 002로 새로 시작한다.
+experiment: pctr-ab-002
+salt: pctr-ab-002
+arms:
+  - name: control
+    model: pctr
+    alias: champion
+    percent: 50
+  - name: treatment
+    model: pctr_xgb
+    alias: champion
+    percent: 50

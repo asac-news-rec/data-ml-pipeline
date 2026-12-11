@@ -137,9 +137,10 @@ def as_booster(loaded):
 
 def log_mlflow(model, params: dict, metrics: dict, x_valid, y_valid, max_age_days: float,
                min_auc: float, max_auc_drop: float, real_data: bool = True) -> bool:
-    """기록·등록하고 추론 서버가 새 모델을 읽어야 하면 True.
+    """기록·등록하고 champion을 새 모델로 옮겼으면 True.
 
     real_data가 False면(실제 로그로 만든 training set이 아니면) 등록만 하고 champion은 옮기지 않는다.
+    A/B 테스트(serving/ab.yaml)는 이 모델의 champion과 XGBoost(training/train_xgb.py)의 champion을 비교한다.
     """
     uri = os.environ.get("MLFLOW_TRACKING_URI")
     if not uri:

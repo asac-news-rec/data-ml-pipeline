@@ -13,13 +13,16 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from feast import FeatureStore
+from feast.repo_config import load_repo_config
 from pydantic import BaseModel, Field, field_validator
 
 from . import examples
 from .features import ARTICLE_ID, fetch_online, missing_flags, to_matrix
-from .model import Model, check_scores
+from .ab import load_router
+from .model import check_scores
 from .recommend import (CandidatePool, CursorError, decode_cursor, load_ranking, make_lists, page,
                         save_ranking)
+from .refresh import running
 
 ROOT = Path(__file__).resolve().parents[1]
 # /v1/recommend가 점수를 낼 때 모든 후보에 넣는 position 피처 값. 응답·반환 기록의 position은 정렬 뒤 순번이다.
@@ -76,6 +79,11 @@ class RecommendItem(BaseModel):
 class RecommendResponse(BaseModel):
     model_version: str = Field(title="모델 버전", description=(
         "점수를 낸 모델 버전. 반환 기록의 model_version에 그대로 저장한다. 다음 페이지도 첫 조회와 같은 값이다."))
+    ab_arm: str | None = Field(title="A/B arm", description=(
+        "이 독자가 들어간 A/B 테스트 arm(serving/ab.yaml의 name, 예: control, treatment). reader_id로 고정된다. "
+        "다음 페이지는 첫 조회 때의 arm이다. null이면 실험 미참여다. 실험이 꺼진 동안(MODEL_URI 버전 고정 롤백 중이거나, "
+        "treatment 모델이 없거나 못 읽거나 control과 같은 버전이라 모든 독자가 control 모델로 점수를 받을 때)과 "
+        "A/B 배포 전에 만든 목록의 다음 페이지가 null이다. arm별 집계에서 null은 뺀다. 모델별 집계는 model_version으로 한다."))
     items: list[RecommendItem] = Field(title="추천 기사 목록", description=(
         "추천 순서대로 정렬한 기사. 최대 size개. 조건에 맞는 기사가 없으면 빈 배열. 이 순서대로 화면에 보여 준다."))
     next_cursor: str | None = Field(title="다음 페이지 위치", description=(
@@ -130,6 +138,10 @@ class Unavailable(BaseModel):
 class RankResponse(BaseModel):
     request_id: str = Field(description="요청의 request_id 그대로")
     model_version: str = Field(description="점수를 낸 모델 버전. 반환 기록의 model_version에 그대로 넣는다.")
+    ab_arm: str | None = Field(description=(
+        "이 독자가 들어간 A/B 테스트 arm(serving/ab.yaml의 name). reader_id로 고정된다. "
+        "null이면 실험 미참여다(MODEL_URI 버전 고정 롤백 중이거나 treatment 모델이 없거나 못 읽었을 때). "
+        "arm별 집계에서 null은 뺀다. 모델별 집계는 model_version으로 한다."))
     features_as_of: str = Field(description=(
         "피처 기준 시각. 지금은 임시로 request_time을 그대로 돌려준다. 실제 피처 시각이 될 때까지 DB에 저장하지 않는다(NULL)."))
     ranked: list[RankedItem] = Field(description="점수를 낸 기사. 이 배열 순서대로 화면에 보여 준다.")
@@ -142,28 +154,34 @@ class RankResponse(BaseModel):
 def load_store() -> FeatureStore:
     repo = Path(os.environ.get("FEAST_REPO_PATH", ROOT / "features/feast/feature_repo"))
     fs_yaml = os.environ.get("FEAST_FS_YAML", "feature_store.gcp.yaml")
-    return FeatureStore(repo_path=str(repo), fs_yaml_file=str(repo / fs_yaml))
+    config = load_repo_config(repo, repo / fs_yaml)
+    # registry 캐시를 만료시키지 않는다(0 = 무기한). 만료되면 그 요청 안에서 GCS를 다시 읽는다(Feast 기본 600초).
+    # 다시 읽기는 serving/refresh.py가 요청 밖에서 새 store로 바꿔 끼운다. yaml은 Airflow materialize·학습과 같이 쓰므로
+    # 서빙에서만 여기서 바꾼다.
+    config.registry.cache_ttl_seconds = 0
+    return FeatureStore(repo_path=str(repo), config=config)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.ready = False
     app.state.store = None
-    app.state.model = None
+    app.state.router = None
     app.state.pool = CandidatePool()
     app.state.lists = make_lists()
     try:
         app.state.store = load_store()
-        model = Model()
-        model.load()
-        app.state.model = model
+        # arm마다 MLflow alias 모델을 읽는다(serving/ab.yaml). ab.yaml이 틀리거나 champion이 없으면 시작하지 않는다.
+        app.state.router = load_router()
         app.state.ready = True
     except Exception:
         # 503만 내며 살아 있으면 /healthz가 200이라 쿠버네티스가 재시작하지 않는다.
         # 프로세스를 끝내 재시작에 맡긴다. 원인은 로그에만 남긴다.
         logger.exception("추론 서버 준비 실패")
         raise
-    yield
+    # 후보 목록·Feast registry는 요청 밖 백그라운드 작업이 다시 읽는다(serving/refresh.py). 종료 때 작업을 취소한다.
+    async with running(app, load_store, logger):
+        yield
 
 
 DESCRIPTION = """뉴스 WAS가 추천순 피드를 만들 때 부르는 API. WAS는 `POST /v1/recommend` 하나만 부른다.
@@ -243,23 +261,40 @@ def healthz() -> dict:
 
 @app.get("/readyz", include_in_schema=False, responses=UNAVAILABLE, summary="요청을 받을 준비 확인(쿠버네티스용)")
 def readyz() -> dict:
-    """시작할 때 모델과 Feast 정의를 읽었으면 200, 읽기 전이면 503. 쿠버네티스 readiness가 부르고 WAS는 부르지 않는다.
+    """모델·Feast 정의·후보 목록을 다 읽었으면 200, 하나라도 읽기 전이면 503. 쿠버네티스 readiness가 부르고 WAS는 부르지 않는다.
 
-    읽기에 실패하면 프로세스가 끝나고 쿠버네티스가 다시 띄운다.
+    모델·Feast 정의 읽기에 실패하면 프로세스가 끝나고 쿠버네티스가 다시 띄운다.
+    후보 목록은 첫 읽기에 실패해도 프로세스는 살아 있고 serving/refresh.py가 REFRESH_RETRY_S초마다 다시 읽는다.
+    처음 읽을 때까지 503이라 롤링 배포 중에는 이전 Pod가 계속 트래픽을 받는다.
+    한 번 읽은 뒤 다시 읽기가 실패하면 이전 목록을 쓰므로 200을 유지한다(모든 Pod가 같이 빠지지 않게).
 
-    Valkey 접속은 확인하지 않는다. Valkey 장애는 /v1/rank의 503으로 드러난다.
+    Valkey 접속은 확인하지 않는다. Valkey 장애는 /v1/recommend의 503으로 드러난다.
     """
-    if not app.state.ready:
+    if not app.state.ready or app.state.pool.loaded_at is None:
         raise HTTPException(503, detail="not ready")
-    return {"status": "ready", "model_version": app.state.model.version}
+    return {"status": "ready", "model_versions": app.state.router.versions()}
 
 
 @app.get("/v1/model", include_in_schema=False, responses=UNAVAILABLE, summary="올라간 모델 버전(운영 확인용)")
 def model_version() -> dict:
-    """지금 올라간 모델 버전. 사람이 확인할 때 쓰고 WAS는 부르지 않는다(/v1/rank 응답에 들어 있다)."""
+    """A/B arm별로 올라간 모델 버전과 후보 목록·Feast registry를 마지막으로 다시 읽은 시각. 사람이 확인할 때 쓰고 WAS는 부르지 않는다(/v1/recommend 응답에 들어 있다).
+
+    ab_enabled가 false면 실험을 끈 상태이고 이때 응답 ab_arm은 모두 null이다. 이유는 disabled_reason에 있다
+    (MODEL_URI 버전 고정 롤백이면 pinned_model_uri, treatment 모델을 못 읽었거나 control과 같은 버전이라 대체했으면 fallback_arms).
+    arm_models는 ab.yaml이 arm마다 정한 MLflow 모델(models:/pctr@champion 등), model_versions는 실제로 읽은 버전이다.
+    refresh의 age_s가 interval_s보다 훨씬 크거나 consecutive_failures가 쌓이면 오래된 후보 목록·registry를 쓰고 있다.
+    """
     if not app.state.ready:
         raise HTTPException(503, detail="not ready")
-    return {"model_version": app.state.model.version}
+    router = app.state.router
+    refresh = getattr(app.state, "refresh", {})
+    return {"experiment": router.config.experiment, "ab_enabled": router.disabled_reason is None,
+            "disabled_reason": router.disabled_reason, "pinned_model_uri": router.pinned,
+            "fallback_arms": list(router.fallback_arms), "model_versions": router.versions(),
+            "arm_models": {arm.name: arm.uri for arm in router.config.arms},
+            "percents": {arm.name: arm.percent for arm in router.config.arms},
+            "candidates_generated_at": app.state.pool.generated_at,
+            "refresh": {name: status.snapshot() for name, status in refresh.items()}}
 
 
 @app.post("/v1/recommend", response_model=RecommendResponse, summary="추천 피드 한 페이지", responses={
@@ -284,28 +319,31 @@ def recommend(request: RecommendRequest = Body(openapi_examples=examples.RECOMME
         except Exception as exc:
             logger.exception("추천 목록 읽기 실패 request_id=%s", request.request_id)
             raise HTTPException(503, detail="inference failed") from exc
-        return RecommendResponse(model_version=saved["model_version"], next_cursor=next_cursor, items=[
+        # 다음 페이지는 첫 조회 때의 모델·arm을 그대로 쓴다(그사이 재배포로 비율이 바뀌어도 한 목록은 한 모델).
+        # A/B 배포 전에 저장한 목록에는 ab_arm이 없다. 그 목록은 지금 arm으로 고른 모델이 아니므로 null(실험 미참여)이다.
+        return RecommendResponse(model_version=saved["model_version"], ab_arm=saved.get("ab_arm"),
+                                 next_cursor=next_cursor, items=[
             RecommendItem(article_id=a, score=s, position=p) for p, a, s in items])
 
+    arm, model = app.state.router.pick(request.reader_id)
     try:
-        app.state.pool.refresh(logger)
         candidates = app.state.pool.pick(request.category, request.subcategory)
         ranked: list[tuple[str, float]] = []
         if candidates:
             # 후보 순서(최신순)가 점수에 들어가지 않게 모두 같은 위치(SCORE_POSITION)에 보였다고 보고 점수를 낸다.
             online = fetch_online(app.state.store, request.reader_id, candidates, datetime.now(timezone.utc),
                                   positions=[SCORE_POSITION] * len(candidates))
-            scores = check_scores(app.state.model.predict(to_matrix(online)), len(candidates))
+            scores = check_scores(model.predict(to_matrix(online)), len(candidates))
             # 점수가 같으면 후보 순서(최신순)를 지킨다
             order = sorted(range(len(candidates)), key=lambda i: -scores[i])
             ranked = [(candidates[i], float(scores[i])) for i in order]
-        version = app.state.model.version
-        list_id = save_ranking(lists, *filters, version, ranked)
+        version = model.version
+        list_id = save_ranking(lists, *filters, version, ranked, ab_arm=arm)
         items, next_cursor = page({"items": ranked}, list_id, 0, request.size)
     except Exception as exc:
         logger.exception("추천 실패 request_id=%s", request.request_id)
         raise HTTPException(503, detail="inference failed") from exc
-    return RecommendResponse(model_version=version, next_cursor=next_cursor, items=[
+    return RecommendResponse(model_version=version, ab_arm=arm, next_cursor=next_cursor, items=[
         RecommendItem(article_id=a, score=s, position=p) for p, a, s in items])
 
 
@@ -325,6 +363,7 @@ def rank(request: RankRequest = Body(openapi_examples=examples.REQUESTS)) -> Ran
     if not app.state.ready:
         raise HTTPException(503, detail="not ready")
 
+    arm, model = app.state.router.pick(request.reader_id)
     top_k = len(request.candidates) if request.top_k is None else request.top_k
     if top_k > len(request.candidates):
         return JSONResponse(status_code=400, content={
@@ -339,7 +378,7 @@ def rank(request: RankRequest = Body(openapi_examples=examples.REQUESTS)) -> Ran
     ]
     if not known:
         return RankResponse(
-            request_id=request.request_id, model_version=app.state.model.version,
+            request_id=request.request_id, model_version=model.version, ab_arm=arm,
             features_as_of=request.context.request_time.isoformat(),
             ranked=[], defaulted=[], unscored=unscored,
         )
@@ -351,7 +390,7 @@ def rank(request: RankRequest = Body(openapi_examples=examples.REQUESTS)) -> Ran
             [position for _, position in known],
         )
         matrix = to_matrix(online)
-        pctrs = check_scores(app.state.model.predict(matrix), len(known))
+        pctrs = check_scores(model.predict(matrix), len(known))
     except Exception as exc:
         logger.exception("추론 실패 request_id=%s", request.request_id)
         raise HTTPException(503, detail="inference failed") from exc
@@ -375,7 +414,8 @@ def rank(request: RankRequest = Body(openapi_examples=examples.REQUESTS)) -> Ran
 
     return RankResponse(
         request_id=request.request_id,
-        model_version=app.state.model.version,
+        model_version=model.version,
+        ab_arm=arm,
         # TODO: 온라인 store의 피처 기준 시각을 읽을 수 있게 되면 바꾼다.
         features_as_of=request.context.request_time.isoformat(),
         ranked=ranked,
