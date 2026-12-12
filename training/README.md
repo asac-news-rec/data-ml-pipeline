@@ -226,7 +226,7 @@ GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --dry-run  # �
 - 확인: 운영 `clean.served` 12/11~12/12 독자 299명에서 BigQuery 식과 Python `bucket()`이 모두 같았다(2026-12-12).
 - `arm`은 `model_version`이 있는 행에만 붙인다. `reader_id`가 없는 노출은 `arm` NULL이다.
 
-다시 계산한 arm은 "실험이 켜져 있었다면 받았을 arm"이다. 그래서 SQL이 `in_experiment`도 낸다. `in_experiment`는 그 노출을 점수 낸 모델(`model_version`의 `@` 앞 이름)이 arm의 모델(`ab.yaml`)과 같은지다. **A/B 판정은 `in_experiment = true` 행만 쓴다.** 이 판정을 SQL에서 하므로 CLI와 Looker Studio가 같은 기준을 쓴다.
+다시 계산한 arm은 "실험이 켜져 있었다면 받았을 arm"이다. 그래서 SQL이 `in_experiment`도 낸다. `in_experiment`는 그 노출을 점수 낸 모델(`model_version`의 `@` 앞 이름)이 arm의 모델(`ab.yaml`)과 같은지다. **A/B 판정은 `in_experiment = true` 행만 쓰고, 그날 treatment에 `false` 행이 있는 날짜는 통째로 뺀다.** 이 판정을 SQL에서 하므로 CLI와 Looker Studio가 같은 기준을 쓴다.
 
 | `in_experiment = false`가 되는 경우 | 예 | 처리 |
 |---|---|---|
@@ -262,4 +262,4 @@ GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --end-date 2026
 
 2. Looker Studio → 데이터 추가 → BigQuery → 맞춤 쿼리 → 결제 프로젝트 `final-project-513508`를 고른다.
 3. SQL을 붙여 넣고 **기간 매개변수 사용 설정**을 켠다. 보고서의 기간 컨트롤이 `served_date` 범위가 된다.
-4. 차트는 시계열로 두고 측정기준 `date`, 분류 측정기준 `arm`(모델 버전별로 볼 때는 `model_version`)을 쓴다. arm별로 볼 때는 필터 `in_experiment = true`를 꼭 건다. 이 필터가 없으면 실험이 꺼진 날도 control/treatment 비교처럼 보인다. 여러 날을 묶어 볼 때는 `ctr`을 평균하지 말고 계산된 필드 `SUM(clicks) / SUM(impressions)`를 쓴다.
+4. 차트는 시계열로 두고 측정기준 `date`, 분류 측정기준 `arm`(모델 버전별로 볼 때는 `model_version`)을 쓴다. arm별로 볼 때는 필터 `in_experiment = true`를 꼭 건다. 이 필터가 없으면 실험이 꺼진 날도 control/treatment 비교처럼 보인다. 일부 시간만 꺼진 날은 이 필터만으로 빠지지 않으므로, CLI 경고에 나온 날짜는 `date` 필터로 함께 뺀다. 여러 날을 묶어 볼 때는 `ctr`을 평균하지 말고 계산된 필드 `SUM(clicks) / SUM(impressions)`를 쓴다.
