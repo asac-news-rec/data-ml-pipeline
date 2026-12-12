@@ -230,7 +230,7 @@ GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --dry-run  # �
 
 | `in_experiment = false`가 되는 경우 | 예 | 처리 |
 |---|---|---|
-| 추론 서버가 실험을 끈 시간(이미지 교체 전, `pctr_xgb@champion` 없음·못 읽음) | treatment arm 행이 `pctr@10` | 그 행만 뺀다. 이 시간에도 control arm 독자는 실험 중과 같은 control 모델을 받으므로 control 행에 섞이는 노출은 없다 |
+| 추론 서버가 실험을 끈 시간(이미지 교체 전, `pctr_xgb@champion` 없음·못 읽음) | treatment arm 행이 `pctr@10` | 그 행만 뺀다. 이 시간에도 control arm 독자는 실험 중과 같은 control 모델을 받으므로 control 행에 섞이는 노출은 없다. 다만 하루 중 일부 시간만 꺼진 날은 treatment에는 켜져 있던 시간의 노출만, control에는 그날 전체 노출이 남아 시간대 편향이 섞인다. 그래서 그날 treatment에 `false` 행이 있으면 그 날짜는 A/B 판정에서 통째로 뺀다(CLI 경고가 알려 주는 날짜) |
 | `MODEL_URI` 버전 고정 롤백 | `model_version = models:/pctr/5`(`@` 없음) | 두 arm 모두 false로 빠진다 |
 | 리포트 기간에 지금 `ab.yaml`과 다른 salt로 돌던 기간이 있다 | `pctr-ab-003`으로 바꾼 뒤 `pctr-ab-002` 기간을 같이 돌림 | 그 기간 arm은 실제 arm과 무관하게 다시 섞인다. 기간을 나눠 그때의 `ab.yaml`을 `--ab-config`로 준다 |
 
