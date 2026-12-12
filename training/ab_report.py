@@ -1,7 +1,8 @@
 """[파이프라인 구간: 학습·평가] 모델 버전별 하루 CTR 표를 BigQuery에서 뽑는다(온라인 A/B 비교).
 
 `training/sql/ab_ctr_daily.sql` 하나를 실행한다. 노출·클릭·제외 기준은 `training/build_training_set.py`와 같다.
-결과 열: date(KST), segment(real·collector), model_version, impressions, clicks, ctr, readers.
+결과 열: date(KST), segment(real·collector), arm, model_version, impressions, clicks, ctr, readers.
+arm은 `serving/ab.yaml`의 salt·비율로 추론 서버(serving/ab.py bucket())와 같은 식으로 BigQuery에서 다시 계산한다.
 
 사용:
   python training/ab_report.py                       # 오늘(KST)까지 최근 7일
@@ -19,14 +20,18 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 KST = timezone(timedelta(hours=9))
 SQL = Path(__file__).parent / "sql" / "ab_ctr_daily.sql"
+AB_CONFIG = Path(__file__).resolve().parents[1] / "serving" / "ab.yaml"
 TABLES = ("served", "actions", "excluded_readers")
-COLUMNS = ("date", "segment", "model_version", "impressions", "clicks", "ctr", "readers")
+COLUMNS = ("date", "segment", "arm", "model_version", "impressions", "clicks", "ctr", "readers")
+# salt·arm·model 이름은 SQL 문자열 리터럴로 들어간다. 따옴표·역슬래시가 섞이지 않게 글자를 제한한다.
+SAFE_NAME = re.compile(r"[A-Za-z0-9_.:-]+")
 # Looker Studio 맞춤 쿼리의 날짜 범위 매개변수(@DS_START_DATE, @DS_END_DATE, YYYYMMDD 문자열)로 바꾼다.
 LOOKER_PARAMS = {
     "@action_last_date": "DATE_ADD(PARSE_DATE('%Y%m%d', @DS_END_DATE), INTERVAL 1 DAY)",
@@ -43,8 +48,34 @@ def dates(end: date, days: int) -> dict:
             "action_last_date": end + timedelta(days=1)}
 
 
-def render(project: str, clean: str, looker: bool = False) -> str:
+def load_ab(path: Path = AB_CONFIG) -> dict:
+    """serving/ab.yaml에서 salt와 arm별 bucket 범위 [lo, hi)를 읽는다. 추론 서버 Router와 같이 위 arm부터 percent만큼 차지한다."""
+    import yaml
+
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    salt, arms, lo = str(raw.get("salt") or ""), [], 0
+    for a in raw.get("arms") or []:
+        name, model, percent = str(a.get("name") or ""), str(a.get("model") or ""), a.get("percent")
+        if type(percent) is not int or percent < 0:
+            raise ValueError("ab.yaml percent는 0 이상의 정수여야 한다")
+        arms.append({"name": name, "model": model, "lo": lo, "hi": lo + percent})
+        lo += percent
+    if not arms or lo != 100:
+        raise ValueError(f"ab.yaml arms percent 합이 {lo}이다. 100이어야 한다")
+    for value in [salt] + [a["name"] for a in arms] + [a["model"] for a in arms]:
+        if not SAFE_NAME.fullmatch(value):
+            raise ValueError(f"ab.yaml 값 {value!r}에 SQL 리터럴로 쓸 수 없는 글자가 있다")
+    return {"salt": salt, "arms": arms}
+
+
+def arms_sql(ab: dict) -> str:
+    return "\n  UNION ALL ".join(f"SELECT '{a['name']}' AS arm, {a['lo']} AS lo, {a['hi']} AS hi" for a in ab["arms"])
+
+
+def render(project: str, clean: str, looker: bool = False, ab: dict | None = None) -> str:
+    ab = ab or load_ab()
     text = SQL.read_text(encoding="utf-8")
+    text = text.replace("{ab_arms}", arms_sql(ab)).replace("{ab_salt}", f"'{ab['salt']}'")
     for t in TABLES:   # format()은 주석의 중괄호도 건드리므로 정한 이름만 바꾼다
         text = text.replace(f"`{{clean_{t}}}`", f"`{project}.{clean}.{t}`")
     if looker:
@@ -64,9 +95,20 @@ def table(rows: list[dict]) -> str:
     lines = ["| " + " | ".join(COLUMNS) + " |", "|" + "---|" * len(COLUMNS)]
     for r in rows:
         ctr = "" if r["ctr"] is None else f"{r['ctr']:.2%}"
-        lines.append(f"| {r['date']} | {r['segment']} | {r['model_version'] or 'NULL'} | {r['impressions']:,} | {r['clicks']:,} "
-                     f"| {ctr} | {r['readers']:,} |")
+        lines.append(f"| {r['date']} | {r['segment']} | {r['arm'] or 'NULL'} | {r['model_version'] or 'NULL'} "
+                     f"| {r['impressions']:,} | {r['clicks']:,} | {ctr} | {r['readers']:,} |")
     return "\n".join(lines)
+
+
+def experiment_off_dates(rows: list[dict], ab: dict) -> list:
+    """다시 계산한 arm의 모델과 실제 점수를 낸 모델(model_version의 @ 앞)이 다른 행이 있는 날짜.
+
+    그날은 추론 서버가 실험을 끈 시간이 있다(모든 독자가 control 모델). 그 시간의 control arm 노출은 실험 중 노출과 구분되지
+    않으므로, 그날은 A/B 판정에서 뺀다.
+    """
+    model_of = {a["name"]: a["model"] for a in ab["arms"]}
+    return sorted({r["date"] for r in rows
+                   if r["arm"] and r["model_version"] and r["model_version"].split("@")[0] != model_of.get(r["arm"])})
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -85,17 +127,21 @@ def main(argv: list[str] | None = None) -> None:
         print(render(project, clean, looker=args.looker))
         return
     values = dates(args.end_date or datetime.now(KST).date(), args.days)
+    ab = load_ab()
     from google.cloud import bigquery
 
     client = bigquery.Client(project=project)
     config = bigquery.QueryJobConfig(query_parameters=params(values), dry_run=args.dry_run, use_query_cache=False)
-    job = client.query(render(project, clean), job_config=config)
+    job = client.query(render(project, clean, ab=ab), job_config=config)
     print(f"served_date {values['first_date']} ~ {values['last_date']}, 클릭은 event_date {values['action_last_date']}까지")
     if args.dry_run:
         print(f"dry run: {job.total_bytes_processed:,} bytes ({job.total_bytes_processed / 2**20:.1f} MiB)")
         return
     rows = [dict(r.items()) for r in job.result()]
     print(table(rows))
+    off = experiment_off_dates(rows, ab)
+    if off:
+        print(f"⚠️ 실험이 꺼진 시간이 있는 날(arm과 model_version의 모델이 다름): {', '.join(map(str, off))}. A/B 판정에서 뺀다.")
     print(f"읽은 바이트: {job.total_bytes_processed:,} ({job.total_bytes_processed / 2**20:.1f} MiB)")
 
 
