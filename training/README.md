@@ -250,3 +250,4 @@ GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --dry-run  # �
 2. Looker Studio → 데이터 추가 → BigQuery → 맞춤 쿼리 → 결제 프로젝트 `final-project-513508`를 고른다.
 3. SQL을 붙여 넣고 **기간 매개변수 사용 설정**을 켠다. 보고서의 기간 컨트롤이 `served_date` 범위가 된다.
 4. 차트는 시계열로 두고 측정기준 `date`, 분류 측정기준 `arm`(모델 버전별로 볼 때는 `model_version`)을 쓴다. 여러 날을 묶어 볼 때는 `ctr`을 평균하지 말고 계산된 필드 `SUM(clicks) / SUM(impressions)`를 쓴다.
+   `arm`은 실험이 켜져 있었다면 받았을 arm이고, 실험 꺼진 날 경고는 CLI(`python training/ab_report.py`)에서만 나온다. 대시보드에는 경고가 없으므로, 같은 기간을 CLI로 한 번 돌려 경고가 나온 날(arm과 `model_version`의 모델이 다른 날)은 Looker 필터로 뺀다.
