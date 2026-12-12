@@ -44,16 +44,17 @@ class Render(unittest.TestCase):
         self.assertIn("DATE_ADD(PARSE_DATE('%Y%m%d', @DS_END_DATE), INTERVAL 1 DAY)", sql)
 
     def test_table(self):
-        out = A.table([{"date": date(2026, 12, 8), "segment": "real", "arm": None, "model_version": None, "impressions": 1000,
+        out = A.table([{"date": date(2026, 12, 8), "segment": "real", "arm": None, "in_experiment": None, "model_version": None, "impressions": 1000,
                         "clicks": 3, "ctr": 0.003, "readers": 2}])
-        self.assertIn("| 2026-12-08 | real | NULL | NULL | 1,000 | 3 | 0.30% | 2 |", out)
+        self.assertIn("| 2026-12-08 | real | NULL | NULL | NULL | 1,000 | 3 | 0.30% | 2 |", out)
 
     def test_ab_filled_from_yaml(self):
         # 운영 serving/ab.yaml 값(salt, control 50 · treatment 50)이 SQL에 들어간다
         sql = A.render("p", "clean")
         self.assertNotIn("{ab_", sql)
         self.assertIn("SHA256(CONCAT('pctr-ab-002', ':', reader_id))", sql)
-        self.assertIn("SELECT 'control' AS arm, 0 AS lo, 50 AS hi\n  UNION ALL SELECT 'treatment' AS arm, 50 AS lo, 100 AS hi", sql)
+        self.assertIn("SELECT 'control' AS arm, 'pctr' AS model, 0 AS lo, 50 AS hi\n"
+                      "  UNION ALL SELECT 'treatment' AS arm, 'pctr_xgb' AS model, 50 AS lo, 100 AS hi", sql)
 
 
 class LoadAb(unittest.TestCase):
@@ -126,6 +127,8 @@ def run_query(served, actions, excluded, ab=ONE_ARM):
     db.create_function("TO_HEX", 1, lambda b: b.hex())
     db.create_function("HEXINT", 1, lambda h: int(h, 16))
     db.create_function("MOD", 2, lambda a, b: a % b)
+    db.create_function("REGEXP_EXTRACT", 2, lambda v, pat: None if v is None or not re.search(pat, v)
+                       else re.search(pat, v).group(1))
     db.create_function("SAFE_DIVIDE", 2, lambda a, b: None if not b else a / b)
     # SQLite 내장 IF()는 3.48부터다. Ubuntu 24.04 기본(3.45)·3.46에서도 돌도록 직접 등록한다.
     db.create_function("IF", 3, lambda c, a, b: a if c else b)
@@ -154,13 +157,13 @@ class Aggregate(unittest.TestCase):
                    ("i3", "r1", "article_open", self.D9, "browser"),   # 다음 날 도착한 클릭도 센다
                    ("i4", "r1", "dwell", self.D8, "browser")]          # article_open이 아니면 클릭이 아니다
         self.assertEqual(run_query(served, actions, []), [
-            (self.D7, "real", "a", "pctr@6", 2, 1, 0.5, 2), (self.D8, "real", None, None, 1, 0, 0.0, 1),
-            (self.D8, "real", "a", "pctr@7", 2, 1, 0.5, 1)])
+            (self.D7, "real", "a", True, "pctr@6", 2, 1, 0.5, 2), (self.D8, "real", None, None, None, 1, 0, 0.0, 1),
+            (self.D8, "real", "a", True, "pctr@7", 2, 1, 0.5, 1)])
 
     def test_out_of_range_rows_ignored(self):
         served = [("i1", "r1", "2026-12-06", "pctr@6"), ("i2", "r1", self.D8, "pctr@7")]
         actions = [("i2", "r1", "article_open", "2026-12-10", "browser")]   # action_last_date(12/9) 뒤
-        self.assertEqual(run_query(served, actions, []), [(self.D8, "real", "a", "pctr@7", 1, 0, 0.0, 1)])
+        self.assertEqual(run_query(served, actions, []), [(self.D8, "real", "a", True, "pctr@7", 1, 0, 0.0, 1)])
 
     def test_exclusions_and_collector_segment(self):
         # 시험 독자·가상 독자는 빼고, 수집기 독자는 collector로 따로 센다
@@ -170,8 +173,8 @@ class Aggregate(unittest.TestCase):
                    ("x", None, "article_open", self.D8, "simulator")]
         # reader_id가 없는 노출(i5)은 arm을 다시 계산할 수 없어 arm NULL 행으로 따로 센다
         self.assertEqual(run_query(served, actions, ["test", None]), [
-            (self.D8, "collector", "a", "pctr@7", 1, 1, 1.0, 1), (self.D8, "real", None, "pctr@7", 1, 0, 0.0, 0),
-            (self.D8, "real", "a", "pctr@7", 1, 0, 0.0, 1)])
+            (self.D8, "collector", "a", True, "pctr@7", 1, 1, 1.0, 1), (self.D8, "real", None, None, "pctr@7", 1, 0, 0.0, 0),
+            (self.D8, "real", "a", True, "pctr@7", 1, 0, 0.0, 1)])
 
     def test_registered_collector_stays_collector(self):
         # README 절차대로 수집 전에 excluded_readers에 등록한 수집기 독자도 collector로 센다.
@@ -183,13 +186,13 @@ class Aggregate(unittest.TestCase):
         actions = [("i2", "col", "article_open", self.D8, "simulator")]
         excluded = [("col", "12/1 관심사 독자 100명"), ("pre", "수집기 12/9 관심사 독자(frontend #75)"), ("load", "12/1 부하 시험")]
         self.assertEqual(run_query(served, actions, excluded), [
-            (self.D8, "collector", "a", "pctr@7", 3, 1, 1 / 3, 2), (self.D8, "real", "a", "pctr@7", 1, 0, 0.0, 1)])
+            (self.D8, "collector", "a", True, "pctr@7", 3, 1, 1 / 3, 2), (self.D8, "real", "a", True, "pctr@7", 1, 0, 0.0, 1)])
 
     def test_collector_before_range_still_collector(self):
         # 범위(12/7~12/8) 전 action으로만 수집기임이 드러난 독자도 collector로 센다(collector_readers에 하한이 없다)
         served = [("i1", "old", self.D8, "pctr@7")]
         actions = [("x", "old", "article_open", "2026-11-29", "simulator")]
-        self.assertEqual(run_query(served, actions, []), [(self.D8, "collector", "a", "pctr@7", 1, 0, 0.0, 1)])
+        self.assertEqual(run_query(served, actions, []), [(self.D8, "collector", "a", True, "pctr@7", 1, 0, 0.0, 1)])
 
 
 class Arm(unittest.TestCase):
@@ -203,6 +206,8 @@ class Arm(unittest.TestCase):
         for r in readers:
             rows = run_query([s for s in served if s[1] == r], [], [], ab=AB)
             got[r] = rows[0][2]
+            # 두 arm 모두 pctr@10을 받은 지금(이미지 교체 전): control만 실험 중, treatment는 in_experiment=FALSE
+            self.assertEqual(rows[0][3], rows[0][2] == "control")
         want = {r: "control" if py_bucket("pctr-ab-002", r) < 50 else "treatment" for r in readers}
         self.assertEqual(got, want)
         self.assertTrue(0 < sum(v == "treatment" for v in want.values()) < 200)   # 두 arm 모두 나온다
@@ -213,17 +218,23 @@ class Arm(unittest.TestCase):
         arm = "control" if py_bucket("pctr-ab-002", r) < 50 else "treatment"
         served = [("i1", r, self.D, None), ("i2", r, self.D, "pctr@10")]
         self.assertEqual(run_query(served, [("i2", r, "article_open", self.D, "browser")], [], ab=AB), [
-            (self.D, "real", None, None, 1, 0, 0.0, 1), (self.D, "real", arm, "pctr@10", 1, 1, 1.0, 1)])
+            (self.D, "real", None, None, None, 1, 0, 0.0, 1), (self.D, "real", arm, arm == "control", "pctr@10", 1, 1, 1.0, 1)])
 
-    def test_experiment_off_dates(self):
-        # treatment arm 독자가 control 모델(pctr@10)을 받은 날 = 실험이 꺼진 시간이 있는 날
-        rows = [{"date": "2026-12-11", "arm": "treatment", "model_version": "pctr@10"},
-                {"date": "2026-12-11", "arm": "control", "model_version": "pctr@10"},
-                {"date": "2026-12-13", "arm": "treatment", "model_version": "pctr_xgb@1"},
-                {"date": "2026-12-13", "arm": "control", "model_version": "pctr@11"},
-                {"date": "2026-12-13", "arm": None, "model_version": None}]
-        self.assertEqual(A.experiment_off_dates(rows, AB), ["2026-12-11"])
+    def test_in_experiment(self):
+        # 실험 중: control 독자 pctr@11, treatment 독자 pctr_xgb@1 → TRUE
+        # 실험 꺼짐: treatment 독자가 pctr@11 → FALSE. MODEL_URI 고정(models:/pctr/5, @ 없음) → 두 arm 모두 FALSE
+        c = next(f"reader-{i}" for i in range(100) if py_bucket("pctr-ab-002", f"reader-{i}") < 50)
+        t = next(f"reader-{i}" for i in range(100) if py_bucket("pctr-ab-002", f"reader-{i}") >= 50)
+        served = [("i1", c, self.D, "pctr@11"), ("i2", t, self.D, "pctr_xgb@1"), ("i3", t, self.D, "pctr@11"),
+                  ("i4", c, self.D, "models:/pctr/5"), ("i5", t, self.D, "models:/pctr/5")]
+        got = {(r[2], r[4]): r[3] for r in run_query(served, [], [], ab=AB)}
+        self.assertEqual(got, {("control", "pctr@11"): True, ("treatment", "pctr_xgb@1"): True,
+                               ("treatment", "pctr@11"): False, ("control", "models:/pctr/5"): False,
+                               ("treatment", "models:/pctr/5"): False})
 
+    def test_out_of_experiment(self):
+        rows = [{"in_experiment": True}, {"in_experiment": False}, {"in_experiment": None}]
+        self.assertEqual(A.out_of_experiment(rows), [{"in_experiment": False}])
 
 if __name__ == "__main__":
     unittest.main()
