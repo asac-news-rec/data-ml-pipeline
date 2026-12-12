@@ -200,24 +200,57 @@ GROUP BY 1, 2 ORDER BY 1, 2
   - 수집기 여부는 독자 단위다. 그래서 12/1 관심사 독자 100명(reason `12/1 관심사 독자 100명(표시 없음, ...)`)은 12/7부터 수집기로 쓰여 `source='simulator'` action이 생겼고, 12/2 노출도 `collector`로 센다.
   - 12/8 기준 운영 `excluded_readers` 519명 중 수집기 독자는 위 100명뿐이고, reason이 `수집기`로 시작하는 행은 아직 없다.
 - `date`는 `served_date`(KST)다. 클릭은 `--end-date` 다음 날 action까지 본다. 그래서 오늘 행은 클릭이 덜 들어와 CTR이 낮게 나올 수 있다.
-- `model_version`이 NULL인 행은 backend가 `model_version`을 보내지 않은 노출이다.
+- `model_version`이 NULL인 행은 backend가 `model_version`을 보내지 않은 노출이다. 최신순·인기순 화면 노출이 여기 들어간다(backend `app/services/feed.py`는 `sort_by=recommended`일 때만 추론 서버를 부른다). A/B 판정에는 `model_version`이 있는 추천순 노출만 쓴다(12/10·12/12 멘토링).
 
 ```bash
 GCP_PROJECT_ID=final-project-513508 python training/ab_report.py            # 오늘(KST)까지 최근 7일
 GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --dry-run  # 읽을 바이트만 본다
 ```
 
-결과 열은 `date`, `segment`, `model_version`, `impressions`, `clicks`, `ctr`, `readers`(그 날 노출을 받은 독자 수)다.
+결과 열은 `date`, `segment`, `arm`, `in_experiment`, `model_version`, `impressions`, `clicks`, `ctr`, `readers`(그 날 노출을 받은 독자 수)다. `arm`은 아래 「A/B arm」대로 다시 계산한 값이다.
 
 `clicks`는 노출 날짜부터 `--end-date` 다음 날(KST)까지 일어난 `article_open`만 센다. 로깅 서버는 받은 시각 앞 24시간 안의 `event_time`을 받으므로(frontend `logging_service/schema.py` `timestamp()`), 클릭을 보는 마지막 날(`--end-date`+1일, `@action_last_date`) 23:59 클릭은 그다음 날(`--end-date`+2일) 23:59까지 들어올 수 있다. 그래서 `--end-date`+2일이 끝나고(`--end-date`+3일 0시 KST) `clean_events`가 따라잡기(매시 실행, lookback 3시간) 전까지는 어느 날 행이든 `clicks`가 늘어날 수 있다(마지막 날 행이 가장 크게). 예: `--end-date 2026-12-07`은 12/8 클릭까지 세고, 12/10 0시 KST 뒤 `clean_events`가 따라잡으면 더 바뀌지 않는다. 그 뒤 같은 인자로 다시 돌리면 값이 같다. 단, `clean.excluded_readers`가 그대로일 때만 그렇다. 독자를 새로 등록하면 그 독자의 과거 노출이 `real`에서 빠진다. 부하 시험 등으로 등록된 독자를 `--reason "수집기 ..."`로 다시 등록하면 수집기 여부가 독자 단위라서 그 독자의 **과거 노출 전부**(수집기로 쓰기 전 부하 시험 노출 포함)가 `collector` 행으로 새로 들어간다. 그래서 부하 시험에 쓴 독자 ID는 되도록 수집기로 다시 쓰지 않는다. 12/8 기준 reason이 `수집기`로 시작하는 행은 없어 지금 리포트에는 영향이 없다.
 
-⚠️ 이 표는 **모델 버전별 관측 CTR**이다. A/B 효과가 아니다. 지금은 독자를 무작위로 나눈 기록(`ab_arm`)이 `clean.served`에 없다. 그래서 같은 날 두 `model_version`이 보여도 champion이 바뀐 시각 앞뒤의 노출이라 시간대와 독자가 다르다. `ab_arm`이 기록되기 전에는 두 행의 CTR 차이를 모델 효과로 해석하지 않는다. 예: 운영 12/8은 `model_version` NULL 행(08:11~23:59 KST, 203명)과 `pctr@7` 행(09:43~20:02 KST, 105명)이 시간대와 독자가 서로 다르다(2026-12-10 조회).
+⚠️ 같은 날 두 `model_version`이 보여도 champion이 바뀐 시각 앞뒤의 노출이라 시간대와 독자가 다르다. 모델 효과는 `model_version`끼리가 아니라 `arm`끼리 비교한다(아래 「A/B arm」). 예: 운영 12/8은 `model_version` NULL 행(08:11~23:59 KST, 203명)과 `pctr@7` 행(09:43~20:02 KST, 105명)이 시간대와 독자가 서로 다르다(2026-12-10 조회).
 
 읽는 바이트(운영 dry run): 7일 전체 쿼리는 12/8(`--end-date 2026-12-08`) **17,921,533 bytes(17.1 MiB)**, 12/9 **20,362,102 bytes(19.4 MiB)**다. 그중 `collector_readers`(`clean.actions` 전체 이력, 날짜 하한 없음)만 dry run하면 12/8 **3,388,758 bytes(3.2 MiB)**, 12/9 **3,877,333 bytes(3.7 MiB)**다(12/9 `clean.actions` 68,567행, 11/24~12/9). `collector_readers`는 actions가 쌓이는 만큼 늘어난다(12/8→12/9 약 0.5 MB). 1회 20 MB면 1 TiB의 약 0.002%라서, Looker Studio가 대시보드를 열 때마다 다시 실행해도 지금 규모에서는 비용 문제가 없다. `collector_readers`가 커지면 수집기 독자를 작은 표로 미리 만들어 두고 그 표를 읽게 바꾼다. Looker Studio 연결 전에 `--dry-run`으로 다시 확인한다.
 
 ### A/B arm
 
-추론 서버 응답 `ab_arm`은 #85에서 추가 중이다(2026-12-10 기준 머지 전). `clean.served`에는 아직 `ab_arm` 열이 없다. #85가 머지돼도 backend main `app/recommendation.py`(2cfa96a 기준)는 추론 서버 응답 중 `model_version`만 반환 기록(served)에 넣고 `ab_arm`은 넣지 않는다. 그래서 이 리포트는 `model_version`으로만 나눈다. 이 상태에서는 실험이 꺼진 기간(`ab_arm` null, 두 arm 모두 champion으로 점수)과 control arm 노출이 같은 `model_version`이라 서로 구분되지 않는다. backend·로그 담당 쪽에 `ab_arm` 기록을 요청하는 것을 검토 중이다. 로그 쪽에서 열이 생기면 `training/sql/ab_ctr_daily.sql`의 SELECT·GROUP BY·ORDER BY에 `s.ab_arm`을 `segment` 뒤, `model_version` 앞에 넣는다.
+`clean.served`에는 `ab_arm` 열이 없다. backend `app/services/feed.py`는 추론 서버 응답 중 `model_version`만 반환 기록에 넣는다. 그래서 이 리포트는 arm을 BigQuery에서 다시 계산한다(12/11 장주현 님 제안·윤모 결정, 로그 스키마는 그대로).
+
+- 식은 추론 서버 `serving/ab.py` `bucket()`과 같다: `sha256(salt + ':' + reader_id)` 앞 8바이트를 부호 없는 big-endian 정수로 읽어 `% 100`.
+  BigQuery INT64는 부호가 있어 앞 4바이트·뒤 4바이트로 나눠 `((hi % 100) * 96 + lo % 100) % 100`으로 계산한다(`2^32 % 100 = 96`).
+- salt와 arm별 bucket 범위는 `serving/ab.yaml`에서 읽는다(`ab_report.py` `load_ab()`). percent는 추론 서버처럼 위 arm부터 bucket을 차지한다(control 0~49, treatment 50~99).
+- backend는 추론 서버에 보낸 `reader_id`를 그대로 `clean.served.reader_id`에 저장한다(backend `app/services/feed.py` `build_recommended_feed_response`). 그래서 같은 독자는 같은 arm이 나온다.
+- 확인: 운영 `clean.served` 12/11~12/12 독자 299명에서 BigQuery 식과 Python `bucket()`이 모두 같았다(2026-12-12).
+- `arm`은 `model_version`이 있는 행에만 붙인다. `reader_id`가 없는 노출은 `arm` NULL이다.
+
+다시 계산한 arm은 "실험이 켜져 있었다면 받았을 arm"이다. 그래서 SQL이 `in_experiment`도 낸다. `in_experiment`는 그 노출을 점수 낸 모델(`model_version`의 `@` 앞 이름)이 arm의 모델(`ab.yaml`)과 같은지다. **A/B 판정은 `in_experiment = true` 행만 쓰고, 그날 treatment에 `false` 행이 있는 날짜는 통째로 뺀다.** 이 판정을 SQL에서 하므로 CLI와 Looker Studio가 같은 기준을 쓴다.
+
+| `in_experiment = false`가 되는 경우 | 예 | 처리 |
+|---|---|---|
+| 추론 서버가 실험을 끈 시간(이미지 교체 전, `pctr_xgb@champion` 없음·못 읽음) | treatment arm 행이 `pctr@10` | 그 행만 뺀다. 이 시간에도 control arm 독자는 실험 중과 같은 control 모델을 받으므로 control 행에 섞이는 노출은 없다. 다만 하루 중 일부 시간만 꺼진 날은 treatment에는 켜져 있던 시간의 노출만, control에는 그날 전체 노출이 남아 시간대 편향이 섞인다. 그래서 그날 treatment에 `false` 행이 있으면 그 날짜는 A/B 판정에서 통째로 뺀다(CLI 경고가 알려 주는 날짜) |
+| `MODEL_URI` 버전 고정 롤백 | `model_version = models:/pctr/5`(`@` 없음) | 두 arm 모두 false로 빠진다 |
+| 리포트 기간에 지금 `ab.yaml`과 다른 salt로 돌던 기간이 있다 | `pctr-ab-003`으로 바꾼 뒤 `pctr-ab-002` 기간을 같이 돌림 | 그 기간 arm은 실제 arm과 무관하게 다시 섞인다. 기간을 나눠 그때의 `ab.yaml`을 `--ab-config`로 준다 |
+
+```bash
+git show <그 실험 때 커밋>:serving/ab.yaml > /tmp/ab-002.yaml
+GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --end-date 2026-12-20 --days 5 --ab-config /tmp/ab-002.yaml
+```
+
+⚠️ 한계: salt가 바뀐 기간이라도 control·treatment 모델이 같은 조합이면(예: 두 실험 모두 control=`pctr`) 일부 행이 우연히 `true`가 된다. 그래서 salt를 바꾸면 기간을 나눠 돌린다. `ab_report.py`는 `false` 행이 있으면 건수·날짜를 경고로 출력한다.
+
+운영 12/11~12/12(`--days 2 --end-date 2026-12-12`, 2026-12-12 조회)는 아직 이미지 교체 전이라 두 arm 모두 `pctr@10`이다. 그래서 treatment 행이 `false`다.
+
+| date | arm | in_experiment | model_version | impressions | clicks | ctr | readers |
+|---|---|---|---|---|---|---|---|
+| 12/11 | control | true | pctr@10 | 6,760 | 652 | 9.64% | 48 |
+| 12/11 | treatment | false | pctr@10 | 6,880 | 755 | 10.97% | 54 |
+| 12/12 | control | true | pctr@10 | 5,040 | 528 | 10.48% | 48 |
+| 12/12 | treatment | false | pctr@10 | 5,220 | 593 | 11.36% | 52 |
+
+같은 모델인데도 두 arm의 CTR이 하루 0.9~1.3%p 다르다. 독자 약 50명씩이라 독자 구성 차이만으로 이 정도가 난다. 실험을 켠 뒤 이 크기의 차이는 모델 효과로 보지 않는다.
 
 ### Looker Studio 대시보드
 
@@ -229,4 +262,4 @@ GCP_PROJECT_ID=final-project-513508 python training/ab_report.py --dry-run  # �
 
 2. Looker Studio → 데이터 추가 → BigQuery → 맞춤 쿼리 → 결제 프로젝트 `final-project-513508`를 고른다.
 3. SQL을 붙여 넣고 **기간 매개변수 사용 설정**을 켠다. 보고서의 기간 컨트롤이 `served_date` 범위가 된다.
-4. 차트는 시계열로 두고 측정기준 `date`, 분류 측정기준 `model_version`을 쓴다. 여러 날을 묶어 볼 때는 `ctr`을 평균하지 말고 계산된 필드 `SUM(clicks) / SUM(impressions)`를 쓴다.
+4. 차트는 시계열로 두고 측정기준 `date`, 분류 측정기준 `arm`(모델 버전별로 볼 때는 `model_version`)을 쓴다. arm별로 볼 때는 필터 `in_experiment = true`를 꼭 건다. 이 필터가 없으면 실험이 꺼진 날도 control/treatment 비교처럼 보인다. 일부 시간만 꺼진 날은 이 필터만으로 빠지지 않으므로, CLI 경고에 나온 날짜는 `date` 필터로 함께 뺀다. 여러 날을 묶어 볼 때는 `ctr`을 평균하지 말고 계산된 필드 `SUM(clicks) / SUM(impressions)`를 쓴다.
