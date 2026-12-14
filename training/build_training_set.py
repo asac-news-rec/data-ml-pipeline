@@ -15,6 +15,12 @@ impression(clean.served) 1건 = 1행. label은 그 impression에 article_open이
   DATA_VALID_FROM       이 시각 이후 impression만 쓴다(시험 로그 빼기). build_feast_sources와 같은 Variable.
                         비어 있으면 거르지 않는다. 예: 2026-11-26T14:00:00+09:00
   TRAINING_SET          출력 parquet (기본 features/feast/data/training_set.parquet)
+  TRAIN_CALIB_FRACTION  train의 최근 몇 %를 calib으로 둘지 (기본 0.1, train_lgbm.py --calib-fraction 기본값과 같다)
+  TRAIN_SEED            fit negative sampling seed (기본 42, train_lgbm.py --seed 기본값과 같다)
+
+fit/calib/valid 나누기와 fit negative 1:1 sampling은 Feast 피처를 붙이기 전에 한다(#114).
+버릴 negative에 피처 1,545열을 붙이면 학습 Pod 메모리가 넘친다(#112). calib·valid는 줄이지 않는다.
+결과 parquet의 part 열(fit/calib/valid)을 train_lgbm.py·train_xgb.py가 그대로 쓴다.
   FEAST_FS_YAML, FEAST_REGISTRY_PATH, FEAST_BQ_TEMP_DATASET, VALKEY_HOST  Feast 설정
 """
 from __future__ import annotations
@@ -96,6 +102,23 @@ def entity_frame(rows, valid_from: datetime):
     return df
 
 
+def sample_fit(entity, calib_fraction: float, seed: int):
+    """train을 시간순으로 fit/calib으로 나누고, fit의 negative만 클릭 수와 같게 줄인다.
+
+    train_lgbm.py의 split_calibration·sample_negatives를 그대로 쓴다. calib·valid 행은 모두 남긴다.
+    남은 행에 part 열(fit/calib/valid)을 붙여 돌려준다. row_id는 바꾸지 않는다.
+    """
+    import numpy as np
+    from train_lgbm import sample_negatives, split_calibration
+
+    fit, calib, valid = split_calibration(entity, calib_fraction)
+    y = entity["label"].to_numpy(np.int32)
+    keep = np.sort(np.concatenate([sample_negatives(y, np.flatnonzero(fit), seed),
+                                   np.flatnonzero(calib), np.flatnonzero(valid)]))
+    part = np.where(fit, "fit", np.where(calib, "calib", "valid"))
+    return entity.assign(part=part).iloc[keep].reset_index(drop=True)
+
+
 def query_rows(project: str, dataset: str, w: dict, include_simulator: bool):
     """QUERY를 window(w)의 범위로 돌려 impression 행(label·simulated 포함)을 DataFrame으로 돌려준다.
 
@@ -165,6 +188,11 @@ def main() -> None:
         print("impression이나 클릭이 부족하다. 학습하지 않는다.")
         sys.exit(NOT_ENOUGH_CLICKS)
 
+    entity = sample_fit(entity, float(os.environ.get("TRAIN_CALIB_FRACTION", "0.1")),
+                        int(os.environ.get("TRAIN_SEED", "42")))
+    print("Feast에 넘기는 행(fit은 negative 1:1 sampling 뒤): " + ", ".join(
+        f"{k} {int((entity['part'] == k).sum()):,}/{int(entity.loc[entity['part'] == k, 'label'].sum()):,}"
+        for k in ("fit", "calib", "valid")))
     df = attach_features(entity)
     out = Path(os.environ.get("TRAINING_SET", ROOT / "features/feast/data/training_set.parquet"))
     out.parent.mkdir(parents=True, exist_ok=True)
