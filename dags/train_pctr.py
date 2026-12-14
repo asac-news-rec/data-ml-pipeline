@@ -6,7 +6,7 @@ train_pctr(LightGBM, pctr)와 train_pctr_xgb(XGBoost, pctr_xgb) Pod가 차례로
 (entity 쿼리 dry run 59.6MB + Feast 원천 표 4개 전체 146MB 상한). 두 번째는 하루 약 0.21GB, 한 달 약 6GB 더 읽는다.
 GCS에 한 번만 쓰고 같이 읽는 방식은 쓰기 권한·정리 규칙이 새로 필요해 행 수가 늘면 바꾼다.
 한 Pod에 둘을 넣지 않은 것은 재시도(retries) 때 이미 등록한 LightGBM을 다시 학습·등록하지 않게 하려는 것이다.
-동시에 띄우지 않은 것은 worker 노드(e2-standard-2, 8GB)에 requests 3Gi Pod 두 개가 같이 뜨지 않을 수 있어서다.
+동시에 띄우지 않은 것은 worker 노드(e2-highmem-2, 16GB, Pod용 약 12.8Gi)에 requests 10Gi Pod 두 개가 같이 뜨지 않아서다.
 train_pctr_xgb는 train_pctr가 끝나거나 skip돼도 돈다(trigger_rule=none_failed). train_pctr가 실패하면 돌지 않는다.
 종료 코드 96(학습 이미지에 train_xgb.py 없음)·98(champion 유지)·99(클릭 부족)는 skipped가 된다.
 96은 DAG를 학습 이미지보다 먼저 배포한 날(train_work_image에 training/train_xgb.py가 아직 없다)을 위한 임시 가드다.
@@ -189,9 +189,13 @@ def train_pod(task_id: str, script: str, model_out: str, skip_if_missing: bool =
         image_pull_policy="IfNotPresent",
         # 가짜 로그 103,244행 학습의 최대 메모리가 2.2GB였다(로컬, 쓰는 행만 행렬로 만든 뒤).
         # 12/9 운영 실행과 같은 training set(73,092행)으로 LightGBM 2.5GB, XGBoost 2.3GB였다(로컬 max RSS).
+        # 12/12 운영 training set 149,234행(14일)에서 limits 5Gi로 OOMKilled됐다(#112). 그래서 10Gi로 올린다.
+        # requests를 limits와 같게 둔다. requests가 더 작으면 매시 작업 Pod(각 2Gi)와 같은 노드에 올라가고,
+        # 노드 메모리가 모자랄 때 requests보다 많이 쓰는 학습 Pod가 먼저 Evicted된다(infra PR #128 리뷰).
+        # worker 노드 e2-highmem-2(16GB)는 Pod가 쓸 수 있는 메모리가 약 12.8Gi라 10Gi가 들어간다(infra #127).
         container_resources=k8s.V1ResourceRequirements(
-            requests={"cpu": "500m", "memory": "3Gi"},
-            limits={"cpu": "2", "memory": "5Gi"},
+            requests={"cpu": "500m", "memory": "10Gi"},
+            limits={"cpu": "2", "memory": "10Gi"},
         ),
         env_vars={
             "GCP_PROJECT_ID": "{{ var.value.gcp_project_id }}",
