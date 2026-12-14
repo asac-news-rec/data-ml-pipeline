@@ -109,9 +109,9 @@ curl localhost:8080/v1/model
 | 독자: `u_emb`, `hist_clicks`, `last_click_ts`, `hist_exposures` | Feast `get_online_features` 1행 |
 | 독자×기사: `already_opened`, `already_seen` | Feast `get_online_features` 후보 수만큼(정수 2개) |
 | 요청 시각: `article_age_h`, `hour`, `hours_since_last_click` | registry에 등록된 on-demand view `request_context`의 함수를 그대로 부른다(`context_transform`) |
-| `position` | `SCORE_POSITION`(1) |
+| `position` | 옛 열 모델(`position` 포함)만 `LEGACY_FILL`(1)로 채운다. 지금 열 모델은 쓰지 않는다 |
 
-- 입력 행렬은 `serving/features.py` `cached_matrix()`가 만든다. 일반 9열은 학습과 같은 `serving/matrix.py` `head_matrix()`를 거친다(열 순서, `FILL_ZERO` 결측 0).
+- 입력 행렬은 `serving/features.py` `cached_matrix(..., names)`가 만든다. `names`는 그 arm 모델의 feature 이름이다. 일반 열은 학습과 같은 `serving/matrix.py` `head_matrix()`를 거친다(모델의 열 순서, `FILL_ZERO` 결측 0, 옛 열이면 `position`=1).
 - **학습–서빙 일관성**: `cached_matrix()`의 행렬은 Feast로 모두 읽는 경로 `to_matrix(fetch_online(...))`와 dtype·shape·값(NaN 위치 포함)이 같다. `tests/test_serving_feature_cache.py`가 실제 `definitions.py`를 등록한 store로 두 경로를 비교한다(독자 피처 있음·클릭 없음·프로필 없음·신규, 피처 없는 기사, 캐시에 없는 기사, 요청 시각·position). feature service `ctr_lgbm_v1`의 피처가 바뀌면 같은 테스트의 `test_cache_features_cover_the_feature_service`가 실패한다.
 - `/v1/rank`(내부 확인용)는 그대로 `fetch_online`으로 모두 읽는다. 배포 뒤 같은 독자·후보로 두 API의 점수를 비교할 수 있다.
 - 채우기: 시작할 때(`lifespan`의 `yield` 전) 후보 목록 전체를 한 번 읽고, 그 뒤 `ARTICLE_FEATURES_REFRESH_S`(60)초마다 백그라운드 작업이 채운다. 평소에는 캐시에 없는 기사와 임베딩이 없던 기사만 읽고, `ARTICLE_FEATURES_FULL_REFRESH_S`(300)초마다 전부 다시 읽는다. 후보 목록에서 빠진 기사는 버린다. `ARTICLE_FEATURES_CHUNK`(200)건씩 읽고 묶음 사이에 `ARTICLE_FEATURES_PAUSE_S`(0.02)초 쉰다.
