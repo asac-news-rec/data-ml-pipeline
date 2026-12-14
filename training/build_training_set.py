@@ -17,11 +17,11 @@ impression(clean.served) 1건 = 1행. label은 그 impression에 article_open이
   TRAINING_SET          출력 parquet (기본 features/feast/data/training_set.parquet)
   TRAIN_CALIB_FRACTION  train의 최근 몇 %를 calib으로 둘지 (기본 0.1, train_lgbm.py --calib-fraction 기본값과 같다)
   TRAIN_SEED            fit negative sampling seed (기본 42, train_lgbm.py --seed 기본값과 같다)
+  FEAST_FS_YAML, FEAST_REGISTRY_PATH, FEAST_BQ_TEMP_DATASET, VALKEY_HOST  Feast 설정
 
 fit/calib/valid 나누기와 fit negative 1:1 sampling은 Feast 피처를 붙이기 전에 한다(#114).
 버릴 negative에 피처 1,545열을 붙이면 학습 Pod 메모리가 넘친다(#112). calib·valid는 줄이지 않는다.
 결과 parquet의 part 열(fit/calib/valid)을 train_lgbm.py·train_xgb.py가 그대로 쓴다.
-  FEAST_FS_YAML, FEAST_REGISTRY_PATH, FEAST_BQ_TEMP_DATASET, VALKEY_HOST  Feast 설정
 """
 from __future__ import annotations
 
