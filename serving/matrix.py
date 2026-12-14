@@ -52,12 +52,12 @@ def is_missing(value) -> bool:
         return False
 
 
-def to_matrix(df: pd.DataFrame, names: list[str] | None = None, request_position: bool = False) -> np.ndarray:
-    """일반 8 + u_emb 768 + a_emb 768. cold 임베딩은 NaN으로 둔다.
+def head_matrix(df: pd.DataFrame, names: list[str] | None = None, request_position: bool = False) -> np.ndarray:
+    """일반 열(HEAD 순서, names를 주면 그 모델의 일반 열 순서). FILL_ZERO 열의 결측은 0, 나머지 결측은 NaN으로 둔다.
 
-    names를 주면 그 모델의 열 순서로 만든다. 옛 모델 열(position)은 LEGACY_FILL 값(1)으로 채운다.
-    request_position=True면 옛 모델 열에 고정값 대신 df의 같은 이름 열(요청 순번·기록된 노출 자리)을 넣는다.
-    /v1/rank(요청 순번이 계약이다)와 학습의 참고 지표만 쓴다. 지금 열 모델에는 아무 영향이 없다.
+    옛 모델 열(position)은 LEGACY_FILL 값(1)으로 채운다. request_position=True면 고정값 대신 df의 같은 이름 열
+    (요청 순번·기록된 노출 자리)을 넣는다. /v1/rank(요청 순번이 계약이다)와 학습의 참고 지표만 쓴다.
+    지금 열 모델에는 아무 영향이 없다.
     """
     columns = check_names(names) if names is not None else HEAD
     head = df[HEAD].astype("float64").copy()
@@ -65,7 +65,11 @@ def to_matrix(df: pd.DataFrame, names: list[str] | None = None, request_position
     for name, value in LEGACY_FILL.items():
         if name in columns:
             head[name] = df[name].astype("float64") if request_position else value
-    head = head[columns]
+    return head[columns].to_numpy(np.float32)
+
+
+def to_matrix(df: pd.DataFrame, names: list[str] | None = None, request_position: bool = False) -> np.ndarray:
+    """일반 8 + u_emb 768 + a_emb 768. cold 임베딩은 NaN으로 둔다. names·request_position은 head_matrix와 같다."""
 
     def stack(col: str) -> np.ndarray:
         nan = np.full(DIM, np.nan, dtype=np.float32)
@@ -74,4 +78,4 @@ def to_matrix(df: pd.DataFrame, names: list[str] | None = None, request_position
             for value in df[col]
         ])
 
-    return np.hstack([head.to_numpy(np.float32), stack("u_emb"), stack("a_emb")])
+    return np.hstack([head_matrix(df, names, request_position), stack("u_emb"), stack("a_emb")])

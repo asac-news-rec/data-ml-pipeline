@@ -5,6 +5,7 @@
 실행:  uv run --frozen --extra train python training/train_lgbm.py
 
 순서: train을 시간순으로 fit/calib으로 나눈다 → fit의 negative를 1:1로 줄여 학습한다
+(운영 training set은 build_training_set.py가 Feast 피처를 붙이기 전에 이미 나누고 줄였다. part 열, #114)
 → 줄이지 않은 calib으로 확률을 보정한다 → 줄이지 않은 valid로 평가한다.
 MLflow는 선택이다. MLFLOW_TRACKING_URI가 있으면 기록·등록하고, 이전 champion보다 낫거나
 champion이 오래됐는데 AUC 하락이 허용 폭 안일 때만 champion alias를 옮긴다.
@@ -31,7 +32,14 @@ NOT_PROMOTED, NOT_ENOUGH_CLICKS = 98, 99   # dags/train_pctr.py의 skip_on_exit_
 
 
 def split_calibration(df: pd.DataFrame, fraction: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """train의 가장 최근 fraction을 calib으로 뗀다. 같은 시각의 행은 한쪽에만 둔다."""
+    """train의 가장 최근 fraction을 calib으로 뗀다. 같은 시각의 행은 한쪽에만 둔다.
+
+    part 열이 있으면 build_training_set.py가 Feast 피처를 붙이기 전에 이미 나눴다(#114).
+    그 fit은 negative가 줄어 있어 여기서 다시 나누면 경계가 달라진다. 그래서 part를 그대로 쓰고 fraction은 무시한다.
+    """
+    if "part" in df:
+        part = df["part"].to_numpy()
+        return part == "fit", part == "calib", part == "valid"
     train = (df["split"] == "train").to_numpy()
     when = pd.to_datetime(df["event_timestamp"], utc=True)
     cut = when[train].sort_values().iloc[int(train.sum() * (1 - fraction))]

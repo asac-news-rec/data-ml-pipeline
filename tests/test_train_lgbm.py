@@ -22,6 +22,16 @@ class Train(unittest.TestCase):
         self.assertEqual((fit.sum(), calib.sum(), valid.sum()), (8, 2, 1))
         self.assertLess(when[fit].max(), when[calib].min())
 
+    def test_part_column_is_used_as_is(self):
+        # build_training_set.py가 나눈 part 열이 있으면 fraction으로 다시 나누지 않는다(#114).
+        when = pd.to_datetime([f"2026-11-01T00:{m:02d}:00Z" for m in range(5)])
+        df = pd.DataFrame({"split": ["train"] * 4 + ["valid"], "event_timestamp": when,
+                           "part": ["fit", "fit", "calib", "calib", "valid"]})
+        fit, calib, valid = T.split_calibration(df, 0.1)
+        self.assertEqual((fit.tolist(), calib.tolist(), valid.tolist()),
+                         ([True, True, False, False, False], [False, False, True, True, False],
+                          [False, False, False, False, True]))
+
     def test_negatives_are_one_to_one(self):
         y = np.array([1, 0, 0, 0, 1, 0, 0])
         chosen = T.sample_negatives(y, np.arange(6), seed=1)

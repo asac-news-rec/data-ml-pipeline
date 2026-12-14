@@ -23,6 +23,7 @@ uv run --frozen --extra train python training/train_lgbm.py \
 - `models/`는 gitignore라 모델 파일은 커밋하지 않는다.
 - `--rounds`, `--early-stopping`, `--learning-rate`, `--num-leaves`, `--feature-fraction`으로 조정한다.
 - `fit`(train의 앞 90%)은 negative를 클릭과 1:1로 줄여 학습한다. `calib`(train의 최근 10%)과 `valid`는 줄이지 않는다.
+- 이 나누기와 줄이기는 `build_training_set.py`가 Feast 피처를 붙이기 **전에** 한다(#114). 버릴 negative에 피처 1,545열을 붙이지 않아 학습 Pod 메모리가 줄어든다. 결과 parquet의 `part` 열(`fit`/`calib`/`valid`)을 `train_lgbm.py`·`train_xgb.py`가 그대로 쓰고, `--calib-fraction`은 `part` 열이 없는 training set에만 쓴다. 나누는 비율과 seed는 `TRAIN_CALIB_FRACTION`(0.1)·`TRAIN_SEED`(42) 환경변수다.
 - sampling 때문에 커진 확률은 `calib`으로 보정한다(Platt scaling). 보정값은 모델의 leaf 값에 넣어서 `predict()`가 보정된 pctr을 낸다.
 - early stopping도 `calib`으로 하고, 최종 점수는 `valid`로만 잰다.
 - `fit`·`calib`·`valid` 중 하나라도 클릭이 20건(`--min-clicks`)보다 적으면 학습하지 않고 종료 코드 99로 끝난다.

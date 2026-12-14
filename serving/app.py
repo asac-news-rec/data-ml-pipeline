@@ -1,6 +1,7 @@
 """추천 서버. 뉴스 WAS의 POST /v1/recommend에 추천 순서의 기사 ID·점수를 돌려준다.
 
 /v1/rank(후보를 받아 점수만 매기기)는 내부 확인용으로 남긴다."""
+import gc
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -17,7 +18,7 @@ from feast.repo_config import load_repo_config
 from pydantic import BaseModel, Field, field_validator
 
 from . import examples
-from .features import ARTICLE_ID, fetch_online, missing_flags, to_matrix
+from .features import ARTICLE_ID, ArticleCache, cached_matrix, fetch_online, missing_flags, to_matrix
 from .ab import load_router
 from .model import check_scores
 from .recommend import (CandidatePool, CursorError, decode_cursor, load_ranking, make_lists, page,
@@ -161,6 +162,12 @@ def load_store() -> FeatureStore:
     # 다시 읽기는 serving/refresh.py가 요청 밖에서 새 store로 바꿔 끼운다. yaml은 Airflow materialize·학습과 같이 쓰므로
     # 서빙에서만 여기서 바꾼다.
     config.registry.cache_ttl_seconds = 0
+    # materialize(Airflow feast_materialize)는 도는 동안 registry의 feature view 상태를 MATERIALIZING으로 바꿔 둔다.
+    # 그 registry를 읽은 서버는 기본값(false)이면 get_online_features가 ValueError를 내고 /v1/recommend가 503이 된다(#106).
+    # true면 Valkey에 마지막으로 적재된 값을 그대로 돌려준다. registry를 다시 읽는 10분 동안 상태가 굳어 있을 수 있어서 꼭 필요하다.
+    # Feast 0.68은 file registry에서 "typically has no effect" 경고를 내지만, 상태 검사(feast.utils._get_feature_views_to_use)는
+    # registry 종류와 상관없이 이 값을 본다(tests/test_serving_refresh.py에서 확인).
+    config.registry.serve_features_while_materializing = True
     return FeatureStore(repo_path=str(repo), config=config)
 
 
@@ -171,6 +178,8 @@ async def lifespan(app: FastAPI):
     app.state.router = None
     app.state.pool = CandidatePool()
     app.state.lists = make_lists()
+    # 후보 기사의 온라인 피처를 메모리에 둔다(serving/features.py). FEATURE_CACHE=0이면 끄고 요청마다 Feast로 모두 읽는다.
+    app.state.articles = ArticleCache() if os.environ.get("FEATURE_CACHE", "1") != "0" else None
     try:
         app.state.store = load_store()
         # arm마다 MLflow alias 모델을 읽는다(serving/ab.yaml). ab.yaml이 틀리거나 champion이 없으면 시작하지 않는다.
@@ -183,6 +192,10 @@ async def lifespan(app: FastAPI):
         raise
     # 후보 목록·Feast registry는 요청 밖 백그라운드 작업이 다시 읽는다(serving/refresh.py). 종료 때 작업을 취소한다.
     async with running(app, load_store, logger):
+        # 시작하며 만든 객체(라이브러리·registry·후보 목록·기사 피처 캐시)를 GC 검사 대상에서 뺀다.
+        # 안 빼면 전체 GC(2세대)가 돌 때마다 이 객체들을 다 훑어 그 요청이 100ms 넘게 멈춘다(로컬 측정, serving/README.md).
+        gc.collect()
+        gc.freeze()
         yield
 
 
@@ -301,6 +314,18 @@ def model_version() -> dict:
             "refresh": {name: status.snapshot() for name, status in refresh.items()}}
 
 
+def recommend_matrix(store, articles: ArticleCache | None, reader_id: str, candidates: list[str], request_time,
+                     names: list[str] | None = None):
+    """/v1/recommend의 모델 입력 행렬. 기사 피처 캐시가 있으면 쓰고, 없으면 Feast로 모두 읽는다. 두 경로의 값은 같다.
+
+    names는 이 arm 모델의 feature 이름이다(serving/matrix.py check_names). 옛 열 모델은 position=1을 받는다.
+    """
+    if articles is not None:
+        return cached_matrix(store, articles, reader_id, candidates, request_time, SCORE_POSITION, names)
+    return to_matrix(fetch_online(store, reader_id, candidates, request_time,
+                                  positions=[SCORE_POSITION] * len(candidates)), names)
+
+
 @app.post("/v1/recommend", response_model=RecommendResponse, summary="추천 피드 한 페이지", responses={
     200: documented(RecommendResponse, "추천 순서의 기사 ID·점수. 신규 독자도 200이다.", examples.RECOMMEND_RESPONSES),
     400: documented(BadRequest, "필드가 틀렸거나 cursor가 만료·불일치", examples.RECOMMEND_BAD_REQUESTS),
@@ -334,11 +359,11 @@ def recommend(request: RecommendRequest = Body(openapi_examples=examples.RECOMME
         candidates = app.state.pool.pick(request.category, request.subcategory)
         ranked: list[tuple[str, float]] = []
         if candidates:
-            # Feast 요청 값 position은 모든 후보에 SCORE_POSITION을 넣는다(지금 열 모델은 점수에 쓰지 않는다).
-            online = fetch_online(app.state.store, request.reader_id, candidates, datetime.now(timezone.utc),
-                                  positions=[SCORE_POSITION] * len(candidates))
+            # 후보 순서(최신순)가 점수에 들어가지 않게 모두 같은 위치(SCORE_POSITION)에 보였다고 보고 점수를 낸다.
             # 행렬은 이 arm 모델의 열로 만든다. 옛 모델(position 열)은 position=1(LEGACY_FILL)을 받는다.
-            scores = check_scores(model.predict(to_matrix(online, model.feature_names())), len(candidates))
+            matrix = recommend_matrix(app.state.store, app.state.articles, request.reader_id, candidates,
+                                      datetime.now(timezone.utc), model.feature_names())
+            scores = check_scores(model.predict(matrix), len(candidates))
             # 점수가 같으면 후보 순서(최신순)를 지킨다
             order = sorted(range(len(candidates)), key=lambda i: -scores[i])
             ranked = [(candidates[i], float(scores[i])) for i in order]

@@ -68,6 +68,31 @@ class Window(unittest.TestCase):
         self.assertTrue(df["row_id"].is_unique)
 
 
+    def test_sample_fit_drops_only_fit_negatives(self):
+        # fit negative만 Feast 피처를 붙이기 전에 1:1로 줄이고 calib·valid는 모두 남긴다(#114).
+        try:
+            import numpy as np  # noqa: F401
+            import pandas as pd
+            import train_lgbm as T
+        except ImportError as exc:
+            raise unittest.SkipTest(str(exc))
+        when = pd.date_range("2026-11-25", periods=40, freq="min", tz="UTC")
+        label = [1 if i % 10 == 0 else 0 for i in range(40)]
+        rows = pd.DataFrame({"event_timestamp": when, "label": label})
+        entity = B.entity_frame(rows, when[30].to_pydatetime())   # train 30행, valid 10행
+        out = B.sample_fit(entity, 0.1, 42)
+        fit, calib, valid = T.split_calibration(entity, 0.1)
+        self.assertEqual(int((out["part"] == "calib").sum()), int(calib.sum()))
+        self.assertEqual(int((out["part"] == "valid").sum()), int(valid.sum()))
+        fit_rows = out[out["part"] == "fit"]
+        self.assertEqual(int(fit_rows["label"].sum()), int(entity.loc[fit, "label"].sum()))
+        self.assertEqual(int((fit_rows["label"] == 0).sum()), int(fit_rows["label"].sum()))
+        self.assertTrue(set(out["row_id"]) <= set(entity["row_id"]))
+        self.assertTrue(out["row_id"].is_monotonic_increasing)
+        # 학습 스크립트가 다시 나눠도 part 그대로다.
+        f2, c2, v2 = T.split_calibration(out, 0.1)
+        self.assertEqual(out.loc[c2, "row_id"].tolist(), entity.loc[calib, "row_id"].tolist())
+
 def run_query(served, actions, excluded, include_simulator=False):
     """B.QUERY를 SQLite로 돌린다. BigQuery 문법(백틱, IF, @파라미터)만 바꾸고 조건은 그대로 쓴다."""
     w = B.window(datetime(2026, 12, 4, 17, 30, tzinfo=timezone.utc), 3, 24, 3)
