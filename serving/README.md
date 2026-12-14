@@ -113,11 +113,11 @@ curl localhost:8080/v1/model
 - 입력 행렬은 `serving/features.py` `cached_matrix()`가 만든다. 일반 9열은 학습과 같은 `serving/matrix.py` `head_matrix()`를 거친다(열 순서, `FILL_ZERO` 결측 0).
 - **학습–서빙 일관성**: `cached_matrix()`의 행렬은 Feast로 모두 읽는 경로 `to_matrix(fetch_online(...))`와 dtype·shape·값(NaN 위치 포함)이 같다. `tests/test_serving_feature_cache.py`가 실제 `definitions.py`를 등록한 store로 두 경로를 비교한다(독자 피처 있음·클릭 없음·프로필 없음·신규, 피처 없는 기사, 캐시에 없는 기사, 요청 시각·position). feature service `ctr_lgbm_v1`의 피처가 바뀌면 같은 테스트의 `test_cache_features_cover_the_feature_service`가 실패한다.
 - `/v1/rank`(내부 확인용)는 그대로 `fetch_online`으로 모두 읽는다. 배포 뒤 같은 독자·후보로 두 API의 점수를 비교할 수 있다.
-- 채우기: 시작할 때(`lifespan`의 `yield` 전) 후보 목록 전체를 한 번 읽고, 그 뒤 `ARTICLE_FEATURES_REFRESH_S`(60)초마다 백그라운드 작업이 채운다. 평소에는 캐시에 없는 기사와 임베딩이 없던 기사만 읽고, `ARTICLE_FEATURES_FULL_REFRESH_S`(3600)초마다 전부 다시 읽는다. 후보 목록에서 빠진 기사는 버린다. `ARTICLE_FEATURES_CHUNK`(200)건씩 읽고 묶음 사이에 `ARTICLE_FEATURES_PAUSE_S`(0.02)초 쉰다.
+- 채우기: 시작할 때(`lifespan`의 `yield` 전) 후보 목록 전체를 한 번 읽고, 그 뒤 `ARTICLE_FEATURES_REFRESH_S`(60)초마다 백그라운드 작업이 채운다. 평소에는 캐시에 없는 기사와 임베딩이 없던 기사만 읽고, `ARTICLE_FEATURES_FULL_REFRESH_S`(300)초마다 전부 다시 읽는다. 후보 목록에서 빠진 기사는 버린다. `ARTICLE_FEATURES_CHUNK`(200)건씩 읽고 묶음 사이에 `ARTICLE_FEATURES_PAUSE_S`(0.02)초 쉰다.
 - 캐시와 Valkey가 다를 수 있는 시간
   - 후보 목록에 새로 들어온 기사: 없다. 캐시에 없으면 그 요청에서 Feast로 읽는다.
   - 임베딩이 없던 기사가 materialize로 생긴 경우: 최대 `ARTICLE_FEATURES_REFRESH_S`(60)초. 그동안은 이전처럼 `a_emb` NaN으로 점수를 낸다.
-  - 이미 있는 기사 피처 값이 바뀐 경우: 최대 `ARTICLE_FEATURES_FULL_REFRESH_S`(3600)초. `transform/sql/build_feast_sources.sql`의 `article_profile`은 기사별 발행 시각·카테고리·임베딩이라 평소에는 바뀌지 않는다.
+  - 이미 있는 기사 피처 값이 바뀐 경우: 최대 `ARTICLE_FEATURES_FULL_REFRESH_S`(300)초, 곧 5분. `transform/sql/build_feast_sources.sql`의 `article_profile`은 기사별 발행 시각·카테고리·임베딩이라 평소에는 바뀌지 않는다.
 - 시작할 때 캐시를 못 채우거나(`ARTICLE_FEATURES_WARMUP_TIMEOUT_S`(15)초 초과 포함) 채우기가 실패해도 서버는 뜨고 응답 값은 같다. 캐시에 없는 기사를 요청이 Feast로 읽어 느릴 뿐이다. 실패는 `/v1/model`의 `refresh.article_features`와 ERROR 로그로 보인다.
 - `FEATURE_CACHE=0`이면 캐시를 만들지 않고 이전처럼 요청마다 Feast로 모두 읽는다(문제가 생겼을 때 되돌리는 용도).
 - 메모리: 후보 5,000건(`CANDIDATE_MAX`) × 768 × 4바이트 ≈ 15MB. 바꿔 끼우는 동안 잠깐 2배다.
@@ -126,7 +126,7 @@ curl localhost:8080/v1/model
 |---|---|---|
 | `FEATURE_CACHE` | 1 | 0이면 기사 피처 캐시를 끈다 |
 | `ARTICLE_FEATURES_REFRESH_S` | 60 | 새 후보 기사·임베딩 없던 기사를 캐시에 채우는 간격(초) |
-| `ARTICLE_FEATURES_FULL_REFRESH_S` | 3600 | 캐시의 모든 기사를 다시 읽는 간격(초) |
+| `ARTICLE_FEATURES_FULL_REFRESH_S` | 300 | 캐시의 모든 기사를 다시 읽는 간격(초) |
 | `ARTICLE_FEATURES_CHUNK` | 200 | Feast에서 한 번에 읽는 기사 수 |
 | `ARTICLE_FEATURES_PAUSE_S` | 0.02 | 묶음 사이에 쉬는 시간(초) |
 | `ARTICLE_FEATURES_WARMUP_TIMEOUT_S` | 15 | 시작할 때 캐시 채우기를 기다리는 상한(초) |

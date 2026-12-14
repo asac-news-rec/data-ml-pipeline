@@ -28,8 +28,9 @@ CONTEXT_VIEW = "request_context"
 # 기사 피처를 Feast에서 한 번에 읽는 기사 수와, 묶음 사이에 쉬는 시간(초). 백그라운드 갱신이 GIL을 오래 잡지 않게 나눈다.
 ARTICLE_CHUNK = int(os.environ.get("ARTICLE_FEATURES_CHUNK", "200"))
 ARTICLE_PAUSE_S = float(os.environ.get("ARTICLE_FEATURES_PAUSE_S", "0.02"))
-# 이 주기(초)마다 캐시의 모든 기사를 다시 읽는다. materialize DAG가 매시 돌므로 1시간이다. 그 사이에는 새 기사와 피처가 없던 기사만 읽는다.
-ARTICLE_FULL_REFRESH_S = int(os.environ.get("ARTICLE_FEATURES_FULL_REFRESH_S", "3600"))
+# 이 주기(초)마다 캐시의 모든 기사를 다시 읽는다. 캐시 값이 Valkey와 다를 수 있는 시간을 5분 안으로 둔다.
+# 그 사이에는 새 기사와 피처가 없던 기사만 읽는다.
+ARTICLE_FULL_REFRESH_S = int(os.environ.get("ARTICLE_FEATURES_FULL_REFRESH_S", "300"))
 NAN_EMB = np.full(DIM, np.nan, dtype=np.float32)
 
 
