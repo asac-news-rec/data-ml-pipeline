@@ -90,7 +90,8 @@ class Dag(unittest.TestCase):
             train = T.dag.get_task(task_id)
             self.assertEqual(train.startup_timeout_seconds, 600)
             self.assertEqual(train.execution_timeout.total_seconds(), 3600)
-            self.assertEqual(train.container_resources.limits["memory"], "5Gi")
+            self.assertEqual(train.container_resources.requests["memory"], "10Gi")
+            self.assertEqual(train.container_resources.limits["memory"], "10Gi")
             self.assertEqual(train.skip_on_exit_code, [96, 98, 99])
 
     def run_pod_command(self, task_id, scripts):
