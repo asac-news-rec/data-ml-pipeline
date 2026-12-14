@@ -1,5 +1,6 @@
-"""요청 밖 주기 갱신(serving/refresh.py): 후보 목록·Feast registry를 백그라운드에서 다시 읽고, 요청은 GCS를 부르지 않는다."""
+"""요청 밖 주기 갱신(serving/refresh.py): 후보 목록·Feast registry·기사 피처 캐시를 백그라운드에서 다시 읽고, 요청은 GCS를 부르지 않는다."""
 import asyncio
+import gc
 import json
 import logging
 import threading
@@ -40,8 +41,14 @@ class Source:
         return json.dumps({"articles": value})
 
 
-def state(source, store=None) -> SimpleNamespace:
-    return SimpleNamespace(state=SimpleNamespace(pool=R.CandidatePool("x", reader=source), store=store))
+def state(source, store=None, articles=None) -> SimpleNamespace:
+    return SimpleNamespace(state=SimpleNamespace(pool=R.CandidatePool("x", reader=source), store=store,
+                                                 articles=articles))
+
+
+def ids(prefix: str, n: int = 3) -> list[str]:
+    """CandidatePool.load()가 정렬한 순서(최신순)의 기사 ID."""
+    return [a["article_id"] for a in articles(prefix, n)][::-1]
 
 
 async def until(check, timeout_s: float = 2.0) -> None:
@@ -220,6 +227,104 @@ class Refresh(unittest.TestCase):
         self.assertEqual(status.snapshot(), {"last_success_at": "1970-01-01T00:16:40+00:00", "age_s": 3600.0,
                                              "consecutive_failures": 2, "interval_s": 600})
 
+    def test_article_cache_filled_before_serving_then_follows_candidates(self):
+        """시작할 때 후보 기사 피처를 캐시에 채우고, 후보 목록이 바뀌면 백그라운드 작업이 새 목록으로 다시 채운다."""
+        store, cache = MagicMock(name="store"), MagicMock(name="cache")
+        app = state(Source(articles("a"), articles("b")), store=store, articles=cache)
+
+        async def run():
+            async with refresh.running(app, MagicMock(), LOG, candidates_s=0.03, registry_s=60, articles_s=0.02) as tasks:
+                cache.refresh.assert_called_once_with(store, ids("a"))        # yield 전에 1번
+                self.assertEqual(len(tasks), 3)
+                self.assertEqual(app.state.refresh["article_features"].failures, 0)
+                await until(lambda: cache.refresh.call_args.args == (store, ids("b")))
+        asyncio.run(run())
+
+    def test_article_cache_uses_swapped_store(self):
+        """registry를 다시 읽어 store가 바뀌면 캐시 채우기도 새 store로 읽는다."""
+        old, new, cache = MagicMock(name="old"), MagicMock(name="new"), MagicMock(name="cache")
+        app = state(Source(articles("a")), store=old, articles=cache)
+
+        async def run():
+            async with refresh.running(app, MagicMock(return_value=new), LOG, candidates_s=60, registry_s=0.02,
+                                       articles_s=0.02):
+                await until(lambda: cache.refresh.call_args.args[0] is new)
+        asyncio.run(run())
+
+    def test_startup_continues_if_article_cache_fails_and_retries(self):
+        """캐시를 못 채워도 서버는 뜬다(요청이 Feast로 읽는다). retry_s초 뒤 다시 채우고 실패 수를 센다."""
+        cache = MagicMock(name="cache")
+        cache.refresh.side_effect = [ConnectionError("valkey down"), ConnectionError("valkey down"), 5000]
+        app = state(Source(articles("a")), store=MagicMock(), articles=cache)
+
+        async def run():
+            with self.assertLogs("test.refresh", "WARNING") as logs:
+                async with refresh.running(app, MagicMock(), LOG, candidates_s=60, registry_s=60, articles_s=60,
+                                           retry_s=0.02):
+                    status = app.state.refresh["article_features"]
+                    self.assertEqual((status.failures, status.last_success), (1, None))
+                    await until(lambda: status.last_success is not None)
+                    self.assertEqual((status.failures, cache.refresh.call_count), (0, 3))
+            self.assertIn("시작할 때 기사 피처 캐시를 채우지 못했다", logs.output[0])
+            self.assertIn("기사 피처 캐시 다시 읽기 실패(연속 2번", "".join(logs.output))
+        asyncio.run(run())
+
+    def test_skipped_article_refresh_is_not_counted_as_success(self):
+        """다른 스레드가 채우는 중이라 건너뛴 주기 작업은 성공으로 세지 않고(last_success 그대로), 실패로도 세지 않는다."""
+        cache = MagicMock(name="cache")
+        cache.refresh.return_value = None                                  # ArticleCache.refresh: 건너뜀
+        app = state(Source(articles("a")), store=MagicMock(), articles=cache)
+
+        async def run():
+            async with refresh.running(app, MagicMock(), LOG, candidates_s=60, registry_s=60, articles_s=0.02,
+                                       retry_s=0.02):
+                status = app.state.refresh["article_features"]
+                await until(lambda: cache.refresh.call_count >= 3)
+                self.assertEqual((status.failures, status.last_success), (1, None))   # 시작 때 1번 실패로만 센다
+        asyncio.run(run())
+
+    def test_startup_article_cache_fill_is_bounded(self):
+        """캐시 채우기가 걸려도 articles_warmup_timeout_s초 뒤 요청을 받기 시작한다."""
+        release = threading.Event()
+        cache = MagicMock(name="cache")
+        cache.refresh.side_effect = lambda *_: release.wait(5)
+        app = state(Source(articles("a")), store=MagicMock(), articles=cache)
+
+        async def run():
+            started = time.monotonic()
+            try:
+                with self.assertLogs("test.refresh", "WARNING"):
+                    async with refresh.running(app, MagicMock(), LOG, candidates_s=60, registry_s=60, articles_s=60,
+                                               articles_warmup_timeout_s=0.05):
+                        self.assertLess(time.monotonic() - started, 1)
+            finally:
+                release.set()
+        asyncio.run(run())
+
+    def test_article_cache_not_filled_if_valkey_warmup_fails(self):
+        """Valkey 연결을 못 열었으면 시작할 때 캐시를 채우려고 기다리지 않는다. 백그라운드 작업이 채운다."""
+        store, cache = MagicMock(name="store"), MagicMock(name="cache")
+        store.get_online_features.side_effect = ConnectionError("valkey down")
+        app = state(Source(articles("a")), store=store, articles=cache)
+
+        async def run():
+            with self.assertLogs("test.refresh", "WARNING"):
+                async with refresh.running(app, MagicMock(), LOG, candidates_s=60, registry_s=60, articles_s=60,
+                                           retry_s=0.02):
+                    cache.refresh.assert_not_called()
+                    await until(lambda: cache.refresh.call_count >= 1)
+        asyncio.run(run())
+
+    def test_no_article_cache_means_no_job(self):
+        """FEATURE_CACHE=0(app.state.articles가 None)이면 작업은 후보 목록·registry 2개뿐이다."""
+        app = state(Source(articles("a")), store=MagicMock())
+
+        async def run():
+            async with refresh.running(app, MagicMock(), LOG, candidates_s=60, registry_s=60) as tasks:
+                self.assertEqual(len(tasks), 2)
+                self.assertEqual(set(app.state.refresh), {"candidates", "registry"})
+        asyncio.run(run())
+
     def test_shutdown_cancels_tasks(self):
         app = state(Source(articles("a")), store=MagicMock())
 
@@ -264,13 +369,16 @@ class RequestPath(unittest.TestCase):
 class Lifespan(unittest.TestCase):
     def test_lifespan_reads_candidates_and_registry_once_at_start(self):
         """lifespan이 요청을 받기 전에 후보 목록과 registry를 한 번 읽는다."""
-        store = MagicMock()
+        store, cache = MagicMock(), MagicMock()
         model = MagicMock(version="v")
         source = Source(articles("a"))
+        self.addCleanup(gc.unfreeze)
+        gc.unfreeze()
 
         async def start():
             with ExitStack() as stack:
                 stack.enter_context(patch.object(A, "load_store", return_value=store))
+                stack.enter_context(patch.object(A, "ArticleCache", return_value=cache))
                 stack.enter_context(patch.object(A, "CandidatePool", lambda: R.CandidatePool("x", reader=source)))
                 # 모델 읽기: 지금은 serving/model.py Model, A/B(#85) 뒤에는 serving/ab.py load_router
                 for name in ("Model", "load_router"):
@@ -284,6 +392,27 @@ class Lifespan(unittest.TestCase):
                     for c in store.get_feature_service.call_args_list:
                         self.assertEqual(c.kwargs, {"allow_cache": True})
                     store.get_online_features.assert_called_once()
+                    # 기사 피처 캐시도 요청을 받기 전에 한 번 채운다
+                    self.assertIs(A.app.state.articles, cache)
+                    cache.refresh.assert_called_once_with(store, ids("a"))
+                    self.assertIn("article_features", A.model_version()["refresh"])
+                    # 시작하며 만든 객체를 GC 검사 대상에서 뺐다(gc.freeze). 요청 중 전체 GC가 이 객체들을 훑지 않는다
+                    self.assertGreater(gc.get_freeze_count(), 0)
+        asyncio.run(start())
+
+    def test_feature_cache_can_be_turned_off(self):
+        """FEATURE_CACHE=0이면 캐시를 만들지 않고 /v1/recommend가 Feast로 모두 읽는다."""
+        async def start():
+            with ExitStack() as stack:
+                stack.enter_context(patch.dict("os.environ", {"FEATURE_CACHE": "0"}))
+                stack.enter_context(patch.object(A, "load_store", return_value=MagicMock()))
+                stack.enter_context(patch.object(A, "CandidatePool", lambda: R.CandidatePool("x", reader=Source(articles("a")))))
+                for name in ("Model", "load_router"):
+                    if hasattr(A, name):
+                        stack.enter_context(patch.object(A, name, return_value=MagicMock(version="v")))
+                async with A.lifespan(A.app):
+                    self.assertIsNone(A.app.state.articles)
+                    self.assertEqual(set(A.app.state.refresh), {"candidates", "registry"})
         asyncio.run(start())
 
     def test_readyz_waits_for_first_candidates(self):
