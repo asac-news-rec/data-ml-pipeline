@@ -203,7 +203,8 @@ class Parity(unittest.TestCase):
         """feature service ctr_lgbm_v1에 피처가 늘거나 이름이 바뀌면 캐시 경로도 같이 고쳐야 한다."""
         online = F.fetch_online(self.store, "reader-full", IDS[:1], NOW)
         served = set(online.columns) - {"reader_id", "article_id"}
-        self.assertEqual(served, set(F.HEAD) | {"u_emb", "a_emb"})
+        # position은 Feast 요청 값(exposure_request)이라 online에 있지만 모델 피처(HEAD)는 아니다(#71).
+        self.assertEqual(served, set(F.HEAD) | {"u_emb", "a_emb", "position"})
         read = {ref.split(":")[1] for ref in F.ARTICLE_FEATURES + F.READER_FEATURES + F.PAIR_FEATURES}
         context = {"article_age_h", "hour", "hours_since_last_click"}
         self.assertEqual((served - {"position"} - context) | {"published_ts", "last_click_ts"}, read)
@@ -257,6 +258,19 @@ class Parity(unittest.TestCase):
         self.assertFalse(np.isnan(fresh[0, col]))
         self.assert_same(fresh, self.feast_path("reader-full", [LATE]))
 
+    def test_legacy_position_model_matches_feast_path(self):
+        """옛 열 모델(position + 지금 열)도 캐시 경로와 Feast 경로의 행렬이 같고, position 자리는 1이다(#71)."""
+        legacy = ["position"] + F.feature_names()
+        cache = self.warm_cache()
+        cached = F.cached_matrix(self.store, cache, "reader-full", IDS, NOW, 1, legacy)
+        online = F.fetch_online(self.store, "reader-full", IDS, NOW, [1] * len(IDS))
+        feast = F.to_matrix(online, legacy)
+        self.assertEqual(cached.shape, (len(IDS), len(legacy)))
+        np.testing.assert_array_equal(cached, feast)
+        np.testing.assert_array_equal(cached[:, 0], np.ones(len(IDS), dtype=np.float32))
+        # position을 뺀 나머지 열은 지금 열 모델의 행렬과 같다
+        np.testing.assert_array_equal(cached[:, 1:], F.cached_matrix(self.store, cache, "reader-full", IDS, NOW, 1))
+
     def test_failed_refresh_keeps_old_rows(self):
         cache = self.warm_cache()
         rows = cache.rows
@@ -281,7 +295,8 @@ class Parity(unittest.TestCase):
             A.app.state.ready, A.app.state.store, A.app.state.pool = True, self.store, pool
             from serving.ab import Arm, Config, Router
             A.app.state.router = Router(Config("e", "s", (Arm("control", "pctr", "champion", 100),)),
-                                        {"control": MagicMock(version="pctr@test", predict=predict)})
+                                        {"control": MagicMock(version="pctr@test", predict=predict,
+                                                              feature_names=F.feature_names)})
             with patch.object(A, "datetime", MagicMock(now=MagicMock(return_value=NOW))):
                 for cache in (None, self.warm_cache()):
                     A.app.state.articles, A.app.state.lists = cache, R.MemoryLists()

@@ -109,9 +109,9 @@ curl localhost:8080/v1/model
 | 독자: `u_emb`, `hist_clicks`, `last_click_ts`, `hist_exposures` | Feast `get_online_features` 1행 |
 | 독자×기사: `already_opened`, `already_seen` | Feast `get_online_features` 후보 수만큼(정수 2개) |
 | 요청 시각: `article_age_h`, `hour`, `hours_since_last_click` | registry에 등록된 on-demand view `request_context`의 함수를 그대로 부른다(`context_transform`) |
-| `position` | `SCORE_POSITION`(1) |
+| `position` | 옛 열 모델(`position` 포함)만 `LEGACY_FILL`(1)로 채운다. 지금 열 모델은 쓰지 않는다 |
 
-- 입력 행렬은 `serving/features.py` `cached_matrix()`가 만든다. 일반 9열은 학습과 같은 `serving/matrix.py` `head_matrix()`를 거친다(열 순서, `FILL_ZERO` 결측 0).
+- 입력 행렬은 `serving/features.py` `cached_matrix(..., names)`가 만든다. `names`는 그 arm 모델의 feature 이름이다. 일반 열은 학습과 같은 `serving/matrix.py` `head_matrix()`를 거친다(모델의 열 순서, `FILL_ZERO` 결측 0, 옛 열이면 `position`=1).
 - **학습–서빙 일관성**: `cached_matrix()`의 행렬은 Feast로 모두 읽는 경로 `to_matrix(fetch_online(...))`와 dtype·shape·값(NaN 위치 포함)이 같다. `tests/test_serving_feature_cache.py`가 실제 `definitions.py`를 등록한 store로 두 경로를 비교한다(독자 피처 있음·클릭 없음·프로필 없음·신규, 피처 없는 기사, 캐시에 없는 기사, 요청 시각·position). feature service `ctr_lgbm_v1`의 피처가 바뀌면 같은 테스트의 `test_cache_features_cover_the_feature_service`가 실패한다.
 - `/v1/rank`(내부 확인용)는 그대로 `fetch_online`으로 모두 읽는다. 배포 뒤 같은 독자·후보로 두 API의 점수를 비교할 수 있다.
 - 채우기: 시작할 때(`lifespan`의 `yield` 전) 후보 목록 전체를 한 번 읽고, 그 뒤 `ARTICLE_FEATURES_REFRESH_S`(60)초마다 백그라운드 작업이 채운다. 평소에는 캐시에 없는 기사와 임베딩이 없던 기사만 읽고, `ARTICLE_FEATURES_FULL_REFRESH_S`(300)초마다 전부 다시 읽는다. 후보 목록에서 빠진 기사는 버린다. `ARTICLE_FEATURES_CHUNK`(200)건씩 읽고 묶음 사이에 `ARTICLE_FEATURES_PAUSE_S`(0.02)초 쉰다.
@@ -171,7 +171,7 @@ uv run --frozen --extra serving python -c "import json; from serving.app import 
 - arm 모델은 `models:/{model}@{alias}`로 읽는다(`models:/pctr@champion`, `models:/pctr_xgb@champion`). `serving/model.py`가 MLmodel의 flavor(lightgbm·xgboost)를 보고 읽는다. 두 모델 모두 `predict`가 보정된 확률을 낸다.
 - 첫 arm URI는 Deployment env `MODEL_URI`(`models:/pctr@champion`)와 같아야 한다. 다르면 롤백으로 본다(아래).
 - 첫 arm(control) 모델을 못 읽으면 서버는 뜨지 않는다. MLflow 장애도 시작을 멈춘다(쿠버네티스가 다시 띄운다).
-- 다른 arm은 등록 모델·alias가 MLflow에 없거나, 다시 띄워도 못 읽는 모델(피처 열이 다름, 이미지에 xgboost가 없음, xgboost가 모델 파일을 못 읽음)이면 첫 arm 모델로 점수를 내고 **실험 전체를 끈다**(경고 로그). 첫 배포처럼 `pctr_xgb@champion`이 아직 없을 때가 이 경우다. treatment 모델 하나 때문에 추론 서버가 뜨지 못하는 일은 없다.
+- 다른 arm은 등록 모델·alias가 MLflow에 없거나, 다시 띄워도 못 읽는 모델(피처 열이 지금 열도 옛 열(`position`)도 아님, 이미지에 xgboost가 없음, xgboost가 모델 파일을 못 읽음)이면 첫 arm 모델로 점수를 내고 **실험 전체를 끈다**(경고 로그). 첫 배포처럼 `pctr_xgb@champion`이 아직 없을 때가 이 경우다. treatment 모델 하나 때문에 추론 서버가 뜨지 못하는 일은 없다.
 - 이 상태는 `train_pctr`가 감지하지 않는다. `restart_inference_server`는 MLflow 버전과 Deployment annotation만 비교하므로, 버전이 같으면 실험이 꺼져 있어도 재시작하지 않는다(재시작해도 같은 모델을 다시 못 읽는다). `/v1/model`의 `ab_enabled`·`fallback_arms`와 시작 경고 로그로 본다.
 - 다른 URI의 arm이 같은 버전을 읽으면(예: 같은 등록 모델의 두 alias를 arm별로 조회하는 사이에 `train_lgbm`이 alias를 옮김) 두 arm 점수가 같으므로 실험 전체를 끈다(`fallback_arms`, 경고 로그). 지금 설정(`pctr`·`pctr_xgb`)은 등록 모델이 달라 `model_version`이 겹치지 않는다.
 - 실험을 끈 동안 응답 `ab_arm`과 저장 목록의 arm은 모두 null이다. 두 arm이 같은 모델이라 arm별 집계에 넣으면 차이가 희석되기 때문이다. 대체한 arm만 null로 두면 남은 arm과 비교할 대상이 없어서 전체를 끈다.
@@ -229,7 +229,10 @@ curl -X POST localhost:8080/v1/rank -H 'content-type: application/json' -d '{
 
 ## 설계 메모
 
-- 모델 입력은 일반 9 + `u_emb` 768 + `a_emb` 768 = 1,545열이다. `position`은 요청 후보 순서를 1부터 센다.
+- 모델 입력은 일반 8 + `u_emb` 768 + `a_emb` 768 = 1,544열이다. `position`(노출 자리)은 추론 때 알 수 없어 학습과 분포가 달라지므로 피처에서 뺐다(11/29 멘토링).
+- 옛 열 모델(`position`을 넣어 학습한 `pctr`·`pctr_xgb` 버전, 1,545열)도 읽는다. `/v1/recommend`는 `serving/matrix.py`의 `LEGACY_FILL`로 `position` 열을 이전과 같은 값 1로 채운다. `/v1/rank`는 이전처럼 요청 후보 순번(1부터)을 넣는다. 그래서 같은 옛 모델이면 추론 서버 이미지만 바꿔도 두 API의 점수·순위가 그대로다. 지금 열 모델은 두 API 모두 `position`을 쓰지 않는다.
+- A/B arm마다 모델 열이 달라도 된다(한 arm은 옛 열, 다른 arm은 지금 열). arm 모델의 열로 행렬을 만든다. `/v1/model`의 `legacy_position_arms`가 옛 열 모델을 쓰는 arm이다.
+- 모델의 feature 이름·순서가 지금 열도 옛 열(`position` + 지금 열)도 아니면 control은 시작할 때 멈추고, treatment는 실험을 끈다.
 - 독자 피처가 전부 없으면 `READER_FEATURES_NOT_FOUND`, 기사 임베딩이 없으면 `ARTICLE_FEATURES_NOT_FOUND`로 `defaulted`에 넣는다.
 - `news-[0-9a-f]{32}` 형식이 아닌 후보는 `UNKNOWN_ARTICLE`로 `unscored`에 넣는다. 실제 기사 ID 형식이 바뀌면 `ARTICLE_ID` 정규식을 고친다.
 - `features_as_of`는 온라인 store의 피처 기준 시각을 읽을 수 있게 되면 바꾼다. 지금은 `request_time`으로 둔다.

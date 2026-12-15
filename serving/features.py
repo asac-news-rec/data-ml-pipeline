@@ -36,7 +36,10 @@ NAN_EMB = np.full(DIM, np.nan, dtype=np.float32)
 
 def fetch_online(store: FeatureStore, reader_id: str, candidates: list[str], request_time,
                  positions: list[int] | None = None) -> pd.DataFrame:
-    """독자 1명 + 후보 기사 N건의 온라인 피처를 읽는다. position은 후보 순서다."""
+    """독자 1명 + 후보 기사 N건의 온라인 피처를 읽는다.
+
+    position은 Feast 요청 값(exposure_request)이라 채워 보낸다. 모델 피처는 아니다(serving/matrix.py).
+    """
     if positions is None:
         positions = list(range(1, len(candidates) + 1))
     rows = [
@@ -140,8 +143,11 @@ def context_transform(store: FeatureStore):
 
 
 def cached_matrix(store: FeatureStore, articles: ArticleCache, reader_id: str, candidates: list[str],
-                  request_time, position: int) -> np.ndarray:
-    """독자 1명 + 후보 기사 N건의 모델 입력 행렬. to_matrix(fetch_online(...))과 값이 같다.
+                  request_time, position: int, names: list[str] | None = None) -> np.ndarray:
+    """독자 1명 + 후보 기사 N건의 모델 입력 행렬. to_matrix(fetch_online(...), names)과 값이 같다.
+
+    names는 모델의 feature 이름이다(serving/matrix.py check_names). 옛 열 모델(position 열)이면 그 자리에
+    LEGACY_FILL 값(1)이 들어간다. position 인자는 Feast 요청 값이고 지금 열 모델 점수에는 쓰이지 않는다.
 
     request_context(기사 나이·시간대·마지막 클릭 뒤 시간)는 registry에 등록된 on-demand view의 함수를 그대로 부른다.
     학습(get_historical_features)과 fetch_online이 쓰는 것과 같은 함수다.
@@ -171,4 +177,4 @@ def cached_matrix(store: FeatureStore, articles: ArticleCache, reader_id: str, c
     u_emb = reader["u_emb"][0]
     u_row = NAN_EMB if is_missing(u_emb) else np.asarray(u_emb, dtype=np.float32)
     a_emb = np.vstack([NAN_EMB if row[0] is None else row[0] for row in rows])
-    return np.hstack([head_matrix(head), np.tile(u_row, (n, 1)), a_emb])
+    return np.hstack([head_matrix(head, names), np.tile(u_row, (n, 1)), a_emb])

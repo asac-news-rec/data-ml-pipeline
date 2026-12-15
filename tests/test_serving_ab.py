@@ -2,7 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 try:
     from serving import ab
@@ -152,6 +152,48 @@ class LoadRouter(unittest.TestCase):
         with self.assertLogs("uvicorn.error", "WARNING"):
             router = self.load(factory(missing=("pctr_xgb@champion",), error=RuntimeError("feature 순서가 다르다")))
         self.assertIs(router.models["treatment"], router.models["control"])
+        self.assert_experiment_off(router)
+
+    def real_models(self, names_by_uri):
+        """serving/model.py Model의 진짜 열 확인(check_features)을 거치는 모델. MLflow 읽기만 대역이다."""
+        from serving.model import Model
+
+        class Loaded(Model):
+            def load(self):
+                booster = MagicMock()
+                booster.feature_name.return_value = names_by_uri[self.uri]
+                self.model, self.version = booster, self.uri.removeprefix("models:/")
+                self.check_features()
+        return Loaded
+
+    def test_legacy_position_arms_keep_experiment_on(self):
+        """옛 열(position) 모델은 정상 모델이다. 두 arm이 모두 옛 열이거나 한 arm만 옛 열이어도 실험을 끄지 않는다.
+
+        position 제거 전에 학습한 pctr·pctr_xgb champion이 전부 옛 열이라, 이걸 '피처 열 다름'으로 보면 실험이 꺼진다.
+        """
+        from serving.matrix import feature_names
+        new, old = feature_names(), ["position"] + feature_names()
+        control, treatment = "models:/pctr@champion", "models:/pctr_xgb@champion"
+        for names, legacy in (({control: old, treatment: old}, {"control": True, "treatment": True}),
+                              ({control: old, treatment: new}, {"control": True, "treatment": False}),
+                              ({control: new, treatment: old}, {"control": False, "treatment": True}),
+                              ({control: new, treatment: new}, {"control": False, "treatment": False})):
+            with self.subTest(legacy=legacy):
+                router = self.load(self.real_models(names))
+                self.assertEqual(router.fallback_arms, ())
+                self.assertIsNone(router.disabled_reason)
+                self.assertEqual({arm: m.legacy for arm, m in router.models.items()}, legacy)
+                self.assertEqual({arm: m.feature_names() for arm, m in router.models.items()},
+                                 {"control": names[control], "treatment": names[treatment]})
+                self.assertEqual({router.pick(f"r{i}")[0] for i in range(200)}, {"control", "treatment"})
+
+    def test_treatment_with_unknown_columns_still_turns_experiment_off(self):
+        """지금 열도 옛 열도 아닌 treatment는 이전처럼 control 모델로 대체하고 실험을 끈다."""
+        from serving.matrix import feature_names
+        names = {"models:/pctr@champion": ["position"] + feature_names(),
+                 "models:/pctr_xgb@champion": ["other"] + feature_names()}
+        with self.assertLogs("uvicorn.error", "WARNING"):
+            router = self.load(self.real_models(names))
         self.assert_experiment_off(router)
 
     def test_control_with_other_features_fails(self):

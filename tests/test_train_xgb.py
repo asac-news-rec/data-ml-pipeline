@@ -24,6 +24,7 @@ def toy_training_set(path: Path, rows: int = 1200, simulated: bool = True) -> No
     """build_training_set.py와 같은 열을 가진 작은 training set. hist_clicks가 클수록 클릭이 많다."""
     rng = np.random.default_rng(0)
     df = pd.DataFrame({c: rng.random(rows) for c in HEAD})
+    df["position"] = np.arange(rows) % 20 + 1   # training set에는 기록된 노출 자리가 있다. 모델 입력은 아니다
     df["hist_clicks"] = rng.integers(0, 5, rows).astype(float)
     df["u_emb"] = [None if i % 3 == 0 else rng.random(DIM).astype(np.float32) for i in range(rows)]
     df["a_emb"] = [rng.random(DIM).astype(np.float32) for _ in range(rows)]
@@ -135,6 +136,39 @@ class Main(unittest.TestCase):
             run = client.get_run(client.get_model_version("pctr_xgb", "2").run_id)
             self.assertEqual(run.data.tags["model_type"], "xgboost")
             self.assertIn("champion_valid_auc", run.data.metrics)
+
+    def test_legacy_position_champion_is_measured_but_not_promoted(self):
+        """pctr_xgb champion이 옛 열(position) 모델이면 새 열 모델은 등록만 하고(98), 옛 champion을 같은 valid로 잰다."""
+        import mlflow
+        import mlflow.xgboost
+        from mlflow import MlflowClient
+        with tempfile.TemporaryDirectory() as d:
+            tmp, uri = Path(d), f"sqlite:///{d}/mlflow.db"
+            toy_training_set(tmp / "ts.parquet")
+            df = pd.read_parquet(tmp / "ts.parquet")
+            legacy = ["position"] + feature_names()
+            x = T.to_matrix(df, legacy, request_position=True)
+            old = xgb.train({"objective": "binary:logistic", "max_depth": 2},
+                            xgb.DMatrix(x, label=df["label"], feature_names=legacy), 5)
+            os.environ["MLFLOW_ARTIFACTS_DESTINATION"] = str(tmp / "artifacts")
+            self.addCleanup(os.environ.pop, "MLFLOW_ARTIFACTS_DESTINATION", None)
+            mlflow.set_tracking_uri(uri)
+            mlflow.set_experiment("pctr")
+            with mlflow.start_run():
+                info = mlflow.xgboost.log_model(old, name="model", registered_model_name="pctr_xgb", model_format="json")
+            client = MlflowClient(tracking_uri=uri)
+            client.set_registered_model_alias("pctr_xgb", "champion", info.registered_model_version)
+
+            result = self.run_main(tmp, mlflow_uri=uri)
+            self.assertEqual(result.returncode, T.NOT_PROMOTED, result.stdout + result.stderr)
+            self.assertIn("alias를 직접 옮긴다", result.stdout)
+            self.assertEqual(str(client.get_model_version_by_alias("pctr_xgb", "champion").version), "1")
+            run = client.get_run(client.get_model_version("pctr_xgb", "2").run_id)
+            for key in ("valid_auc", "champion_valid_auc", "champion_logged_position_valid_auc"):
+                self.assertIn(key, run.data.metrics)
+            new = xgb.Booster()
+            new.load_model(str(tmp / "xgb.json"))
+            self.assertEqual(new.feature_names, feature_names())   # 새 모델은 position 없이 학습한다
 
     def test_without_simulated_column_only_registers(self):
         from mlflow import MlflowClient

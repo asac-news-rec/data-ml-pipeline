@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .features import feature_names
+from .matrix import check_names, is_legacy
 
 
 def read_gcs(uri: str) -> tuple[str, int]:
@@ -28,6 +28,7 @@ class Model:
         self.model = None
         self.flavor = "lightgbm"
         self.version = "unknown"
+        self.names: list[str] = []
 
     def load(self) -> None:
         import lightgbm as lgb
@@ -77,14 +78,33 @@ class Model:
             self.model = lgb.Booster(model_file=str(path))
             self.version = f"local@{int(path.stat().st_mtime)}"
 
-        # 열 순서가 다르면 점수가 조용히 틀린다. 시작할 때 막는다.
-        if self.feature_names() != feature_names():
-            raise RuntimeError("모델 feature 이름·순서가 serving/features.py와 다르다")
+        self.check_features()
+
+    def check_features(self) -> None:
+        """읽은 모델의 열 이름·순서를 확인하고 기억한다. 열 순서가 다르면 점수가 조용히 틀리므로 시작할 때 막는다.
+
+        지금 열(serving/matrix.py HEAD)과 옛 열(position이 맨 앞) 모델만 통과한다. 그 밖은 RuntimeError다
+        (serving/ab.py load_router: control이면 시작을 멈추고, treatment면 control 모델로 대체하고 실험을 끈다).
+        A/B arm마다 열이 달라도 된다(control 옛 열, treatment 지금 열). serving/app.py가 arm 모델의 열로 행렬을 만든다.
+        """
+        if self.flavor == "xgboost":
+            names = list(self.model.feature_names or [])
+        else:
+            names = list(self.model.feature_name())
+        try:
+            check_names(names)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        self.names = names
 
     def feature_names(self) -> list[str]:
-        if self.flavor == "xgboost":
-            return list(self.model.feature_names or [])
-        return self.model.feature_name()
+        """이 모델이 받는 열 이름·순서. load()에서 확인해 둔 값이다. to_matrix(online, model.feature_names())로 쓴다."""
+        return self.names
+
+    @property
+    def legacy(self) -> bool:
+        """position 열을 넣어 학습한 옛 모델인가(/v1/model에 보인다)."""
+        return is_legacy(self.names)
 
     def _resolve(self, client) -> tuple[str, str]:
         """(읽을 URI, model_version). models:/pctr@champion → (models:/pctr/7, pctr@7).
