@@ -21,4 +21,5 @@ COPY features/feast/feature_repo/ /app/features/feast/feature_repo/
 RUN useradd --uid 10001 --create-home app
 USER 10001
 EXPOSE 8080
-CMD ["uvicorn", "serving.app:app", "--host", "0.0.0.0", "--port", "8080"]
+# 로그 형식(한 줄 JSON stdout)은 --log-config가 정한다. serving.app은 import해도 로깅 설정을 바꾸지 않는다.
+CMD ["uvicorn", "serving.app:app", "--host", "0.0.0.0", "--port", "8080", "--log-config", "serving/log_config.json"]
