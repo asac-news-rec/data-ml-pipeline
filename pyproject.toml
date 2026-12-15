@@ -35,6 +35,7 @@ train = [
   "xgboost-cpu",
   "scikit-learn",
   "mlflow",
+  "optuna",
   "pandas",
   "pyarrow",
   "numpy",
