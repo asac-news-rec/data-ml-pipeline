@@ -108,7 +108,9 @@ class Main(unittest.TestCase):
         return subprocess.run(
             [sys.executable, str(ROOT / "training" / "train_xgb.py"), "--training-set", str(data),
              "--model-out", str(tmp / "xgb.json"), "--rounds", "30", "--early-stopping", "10",
-             "--min-clicks", "5", "--min-auc", "0.5", *extra],
+             "--min-clicks", "5", "--min-auc", "0.5",
+             "--skip-quality-check",   # 작은 가짜 training set이라 reader_id 등 품질 검사 열이 없다
+             *extra],
             capture_output=True, text=True, env=env, cwd=tmp, timeout=600)
 
     def test_without_mlflow_saves_calibrated_model(self):
@@ -148,6 +150,21 @@ class Main(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             result = self.run_main(Path(d), "--min-clicks", "10000")
             self.assertEqual(result.returncode, T.NOT_ENOUGH_CLICKS, result.stdout + result.stderr)
+
+
+class QualityCheck(unittest.TestCase):
+    def test_missing_columns_exit_97_like_lgbm(self):
+        """품질 검사를 켜면 train_lgbm.py와 같은 97로 멈춘다(작은 가짜 set에는 reader_id·article_id가 없다)."""
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / "ts.parquet"
+            toy_training_set(data)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "training" / "train_xgb.py"), "--training-set", str(data),
+                 "--model-out", str(Path(d) / "xgb.json")],
+                capture_output=True, text=True, env={k: v for k, v in os.environ.items() if k != "MLFLOW_TRACKING_URI"},
+                cwd=d, timeout=600)
+            self.assertEqual(result.returncode, T.DATA_QUALITY_FAILED, result.stdout + result.stderr)
+            self.assertIn("데이터 품질 실패:", result.stdout)
 
 
 class SameDataAsLgbm(unittest.TestCase):
